@@ -7,7 +7,8 @@ import json
 from typing import Any
 
 from .models import (
-    MAX_INPUT_BYTES,
+    L4_PORT_SPANS,
+    PORT_PROTOS,
     PORTS,
     PROTOS,
     UNSUP,
@@ -16,12 +17,32 @@ from .models import (
     Span,
     require_strict_bool,
     require_strict_int,
+    split_strict_lines,
+    validate_policy_text,
 )
 
 _ANY_FAMILY: dict[str, int] = {"any": 0, "any4": 4, "any6": 6}
 _PROTO_FAMILY: dict[str, int] = {"ip": 4, "ipv6": 6}
-_L4_PORT_SPANS: frozenset[Span] = frozenset({(6, 7), (17, 18)})
 _ICMP_FAMILY: dict[Span, int] = {(1, 2): 4, (58, 59): 6}
+_SG_ONLY_KEYS: frozenset[str] = frozenset({
+    "FromPort",
+    "ToPort",
+    "IpProtocol",
+    "IpRanges",
+    "Ipv6Ranges",
+    "UserIdGroupPairs",
+    "PrefixListIds",
+})
+_NACL_ONLY_KEYS: frozenset[str] = frozenset({
+    "PortRange",
+    "IcmpTypeCode",
+    "RuleNumber",
+    "RuleAction",
+    "CidrBlock",
+    "Ipv6CidrBlock",
+    "Protocol",
+    "Egress",
+})
 
 
 def net_range(
@@ -93,17 +114,24 @@ def parse_proto(token: Any, allow_minus_one: bool = False, aws_mode: bool = Fals
     raise ValueError(f"invalid protocol: {token}")
 
 
-def _port_number(token: str) -> int:
-    """Resolve a Cisco named port or non-negative ASCII base-10 integer string."""
+def _port_number(token: str, proto: Span | None = None) -> int:
+    """Resolve a Cisco named port or canonical ASCII base-10 integer string (no leading zeros)."""
     key = token.lower()
     if key in PORTS:
+        if proto is not None and proto in L4_PORT_SPANS:
+            allowed = PORT_PROTOS.get(key)
+            if allowed is not None and proto[0] not in allowed:
+                proto_name = "TCP" if proto[0] == 6 else "UDP"
+                raise ValueError(f"symbolic port {token!r} is not valid for {proto_name}")
         return PORTS[key]
     if key.isascii() and key.isdigit():
+        if len(key) > 1 and key.startswith("0"):
+            raise ValueError(f"numeric port must not contain leading zeros: {token!r}")
         return int(key)
     raise ValueError(f"invalid port token: {token}")
 
 
-def parse_port(tokens: list[str], cisco_only: bool = False) -> Span:
+def parse_port(tokens: list[str], cisco_only: bool = False, proto: Span | None = None) -> Span:
     """Parse empty/any, single port, a-b range, or Cisco eq/gt/lt/range port clauses."""
     if not tokens:
         return (0, 65536)
@@ -118,14 +146,17 @@ def parse_port(tokens: list[str], cisco_only: bool = False) -> Span:
     if not rest:
         if cisco_only:
             raise ValueError(f"Cisco IOS port clause requires eq/gt/lt/range, got '{tokens[0]}'")
+        if op in PORTS:
+            val = _port_number(op, proto=proto)
+            return port_span(val, val)
         if "-" in op:
             lo_tok, hi_tok = op.split("-", 1)
-            return port_span(_port_number(lo_tok), _port_number(hi_tok))
-        val = _port_number(op)
+            return port_span(_port_number(lo_tok, proto=proto), _port_number(hi_tok, proto=proto))
+        val = _port_number(op, proto=proto)
         return port_span(val, val)
 
     if len(rest) == 1 and op in {"eq", "gt", "lt"}:
-        val = _port_number(rest[0])
+        val = _port_number(rest[0], proto=proto)
         if not 0 <= val <= 65535:
             raise ValueError(f"port value out of bounds: {val}")
         if op == "eq":
@@ -135,7 +166,7 @@ def parse_port(tokens: list[str], cisco_only: bool = False) -> Span:
         return port_span(0, val - 1)
 
     if len(rest) == 2 and op == "range":
-        return port_span(_port_number(rest[0]), _port_number(rest[1]))
+        return port_span(_port_number(rest[0], proto=proto), _port_number(rest[1], proto=proto))
 
     raise ValueError(f"invalid port clause: {' '.join(tokens)}")
 
@@ -216,11 +247,14 @@ def make_rule(
     paf: int = 0,
 ) -> Rule:
     """Construct a normalized rule after enforcing IPv4/IPv6 isolation and L4 port validity."""
+    for label, fam_val in (("saf", saf), ("daf", daf), ("paf", paf)):
+        if type(fam_val) is not int or fam_val not in {0, 4, 6}:
+            raise ValueError(f"invalid IP family {label}={fam_val!r} in rule {rid}")
     icmp_af = _ICMP_FAMILY.get(proto, 0)
     families = {saf, daf, paf, icmp_af} - {0}
     if len(families) > 1:
         raise ValueError(f"mixed IPv4 and IPv6 families in rule {rid}")
-    if port != (0, 65536) and proto not in _L4_PORT_SPANS:
+    if port != (0, 65536) and proto not in L4_PORT_SPANS:
         raise ValueError(f"destination ports are only valid for TCP/UDP in rule {rid}")
     return (rid, allow, next(iter(families), 0), (proto, port, src, dst))
 
@@ -229,15 +263,14 @@ def _extract_single_cidr(obj: dict[str, Any], v4_key: str, v6_key: str) -> tuple
     """Extract exactly one strict AWS IPv4 or IPv6 CIDR field; fail closed if both or neither."""
     if not isinstance(obj, dict):
         raise ValueError(f"expected JSON object for CIDR entry, got {type(obj).__name__}")
-    v4 = obj.get(v4_key)
-    v6 = obj.get(v6_key)
-    has_v4 = v4 is not None
-    has_v6 = v6 is not None
+    has_v4 = v4_key in obj
+    has_v6 = v6_key in obj
     if has_v4 and has_v6:
         raise ValueError(f"ambiguous dual CIDR entry with both {v4_key} and {v6_key}")
     if not has_v4 and not has_v6:
         raise ValueError(f"missing {v4_key} or {v6_key} in AWS entry")
-    span, family = net_range(v4 if has_v4 else v6, require_prefix=True, strict_host_bits=True)
+    raw_cidr = obj[v4_key] if has_v4 else obj[v6_key]
+    span, family = net_range(raw_cidr, require_prefix=True, strict_host_bits=True)
     expected_family = 4 if has_v4 else 6
     if family != expected_family:
         field = v4_key if has_v4 else v6_key
@@ -267,9 +300,12 @@ def _parse_aws_nacl(entries: list[Any], egress: bool) -> list[Rule]:
     for entry in entries:
         if not isinstance(entry, dict):
             raise ValueError("AWS NACL entry must be a JSON object")
-        entry_egress = False
-        if "Egress" in entry:
-            entry_egress = require_strict_bool(entry["Egress"], "Egress")
+        bad_sg_keys = sorted(_SG_ONLY_KEYS & entry.keys())
+        if bad_sg_keys:
+            raise ValueError(f"AWS NACL entry contains misplaced Security Group key(s): {', '.join(bad_sg_keys)}")
+        if "Egress" not in entry:
+            raise ValueError("AWS NACL entry missing required boolean 'Egress' field")
+        entry_egress = require_strict_bool(entry["Egress"], "Egress")
 
         rule_num = require_strict_int(entry["RuleNumber"], "RuleNumber")
         if not 1 <= rule_num <= 32767:
@@ -293,7 +329,7 @@ def _parse_aws_nacl(entries: list[Any], egress: bool) -> list[Rule]:
 
         has_port_range = "PortRange" in entry and entry["PortRange"] is not None
         if has_port_range:
-            if proto not in _L4_PORT_SPANS:
+            if proto not in L4_PORT_SPANS:
                 raise ValueError(f"AWS NACL PortRange is only valid for TCP/UDP (rule #{rule_num})")
             pr = entry["PortRange"]
             if not isinstance(pr, dict):
@@ -302,6 +338,8 @@ def _parse_aws_nacl(entries: list[Any], egress: bool) -> list[Rule]:
                 require_strict_int(pr["From"], "PortRange.From"),
                 require_strict_int(pr["To"], "PortRange.To"),
             )
+        elif proto in L4_PORT_SPANS:
+            raise ValueError(f"AWS NACL TCP/UDP entry #{rule_num} missing required PortRange")
         else:
             port = (0, 65536)
 
@@ -329,7 +367,7 @@ def _parse_aws_sg_ports(perm: dict[str, Any], proto: Span, perm_idx: int) -> Spa
     """Parse AWS Security Group FromPort/ToPort with strict L4 vs non-L4 validation."""
     lo = perm.get("FromPort")
     hi = perm.get("ToPort")
-    is_l4 = proto in _L4_PORT_SPANS
+    is_l4 = proto in L4_PORT_SPANS
 
     if lo is None and hi is None:
         if is_l4:
@@ -353,6 +391,10 @@ def _parse_aws_sg(perms: list[Any], egress: bool, allow_dynamic_refs: bool = Fal
     for perm_idx, perm in enumerate(perms, 1):
         if not isinstance(perm, dict):
             raise ValueError("AWS SG permission must be a JSON object")
+        bad_nacl_keys = sorted(_NACL_ONLY_KEYS & perm.keys())
+        if bad_nacl_keys:
+            keys_str = ", ".join(bad_nacl_keys)
+            raise ValueError(f"AWS SG permission #{perm_idx} contains misplaced NACL key(s): {keys_str}")
         has_dyn_ref = False
         for dyn_key in ("UserIdGroupPairs", "PrefixListIds"):
             if dyn_key in perm and perm[dyn_key] is not None:
@@ -409,6 +451,7 @@ def parse_aws_json(doc: Any, egress: bool = False) -> list[Rule]:
     """Parse single-object AWS Network ACL or Security Group JSON; fail closed on malformed input."""
     eg = require_strict_bool(egress, "egress")
     try:
+        wrapper_kind: str | None = None
         if isinstance(doc, dict):
             if doc.get("NextToken") not in (None, ""):
                 raise ValueError("truncated AWS paginated export (NextToken present); fetch all pages first")
@@ -416,18 +459,29 @@ def parse_aws_json(doc: Any, egress: bool = False) -> list[Rule]:
             if len(wrappers) > 1:
                 raise ValueError("ambiguous JSON containing both NetworkAcls and SecurityGroups")
             if len(wrappers) == 1:
-                wrapped = doc[wrappers[0]]
+                if any(k in doc for k in ("Entries", "IpPermissions", "IpPermissionsEgress")):
+                    raise ValueError(
+                        f"ambiguous JSON mixing '{wrappers[0]}' wrapper with top-level Entries/IpPermissions"
+                    )
+                wrapper_kind = wrappers[0]
+                wrapped = doc[wrapper_kind]
                 if not isinstance(wrapped, list) or len(wrapped) != 1:
-                    raise ValueError(f"{wrappers[0]} wrapper must contain exactly 1 object")
+                    raise ValueError(f"{wrapper_kind} wrapper must contain exactly 1 object")
                 doc = wrapped[0]
 
         if not isinstance(doc, dict):
             raise ValueError("unrecognized JSON firewall format")
+        if doc.get("NextToken") not in (None, ""):
+            raise ValueError("truncated AWS paginated export (NextToken present); fetch all pages first")
 
         has_entries = "Entries" in doc
         has_sg = "IpPermissions" in doc or "IpPermissionsEgress" in doc
         if has_entries and has_sg:
             raise ValueError("ambiguous JSON containing both NACL Entries and SG IpPermissions")
+        if wrapper_kind == "NetworkAcls" and not has_entries:
+            raise ValueError("NetworkAcls wrapper object must contain 'Entries'")
+        if wrapper_kind == "SecurityGroups" and not has_sg:
+            raise ValueError("SecurityGroups wrapper object must contain 'IpPermissions' or 'IpPermissionsEgress'")
 
         if has_entries:
             if not isinstance(doc["Entries"], list):
@@ -468,6 +522,16 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _strip_inline_comment(raw: str, lineno: int) -> str:
+    """Strip spaced '#' or '!' inline comments; reject unspaced '#' or '!' attached to tokens."""
+    for idx, ch in enumerate(raw):
+        if ch in {"#", "!"}:
+            if idx > 0 and not raw[idx - 1].isspace():
+                raise ValueError(f"line {lineno}: inline '{ch}' comment must be preceded by whitespace")
+            return raw[:idx]
+    return raw
+
+
 def _flush_cisco_block(
     block_items: list[tuple[int | None, str, Rule]],
     is_named_block: bool,
@@ -476,11 +540,15 @@ def _flush_cisco_block(
     if not block_items:
         return []
     seqs = [seq for seq, _act, _rule in block_items]
-    all_cisco = all(act in {"permit", "deny"} for _seq, act, _rule in block_items)
-    has_permit = any(act == "permit" for _seq, act, _rule in block_items)
+    has_cisco = any(act in {"permit", "deny"} for _seq, act, _rule in block_items)
+    has_compact = any(act in {"allow", "drop"} for _seq, act, _rule in block_items)
     has_seq = any(seq is not None for seq in seqs)
     has_unseq = any(seq is None for seq in seqs)
-    enforce_seq = is_named_block or (all_cisco and has_permit and has_seq)
+    if has_cisco and has_compact and has_seq:
+        raise ValueError(
+            "ambiguous mix of Cisco permit/deny and compact allow/drop actions with sequence numbers"
+        )
+    enforce_seq = is_named_block or (has_cisco and not has_compact and has_seq)
     if not enforce_seq:
         return [rule for _seq, _act, rule in block_items]
     if has_seq and has_unseq:
@@ -499,20 +567,14 @@ def _flush_cisco_block(
 def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> list[Rule]:
     """Auto-dispatch AWS JSON, Linux iptables-save, or Cisco IOS / compact .acl policy text.
 
-    Strips UTF-8 BOM, rejects null bytes, duplicate JSON keys, NaN/Infinity constants, and
-    oversized inputs (>10 MB), and fails closed with ValueError on any unsupported clause.
+    Strips UTF-8 BOM, rejects null bytes, exotic line separators, duplicate JSON keys,
+    NaN/Infinity constants, and oversized inputs (>10 MB), failing closed with ValueError.
     """
-    if not isinstance(text, str):
-        raise ValueError(f"expected policy text string, got {type(text).__name__}")
+    cleaned = validate_policy_text(text)
     eg = require_strict_bool(egress, "egress")
     if chain is not None and (not isinstance(chain, str) or not chain.strip()):
         raise ValueError(f"expected non-empty chain name, got {chain!r}")
-    if len(text.encode("utf-8")) > MAX_INPUT_BYTES:
-        raise ValueError(f"policy input exceeds {MAX_INPUT_BYTES} byte safety limit")
-    if "\x00" in text:
-        raise ValueError("NUL byte is not allowed in policy input")
 
-    cleaned = text.lstrip("\ufeff")
     if cleaned.lstrip().startswith(("{", "[")):
         if chain is not None:
             raise ValueError("--chain is only supported for Linux iptables-save input")
@@ -525,6 +587,8 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
         except RecursionError:
             raise ValueError("malformed JSON: nesting depth exceeded") from None
         return parse_aws_json(data, egress=eg)
+
+    strict_lines = split_strict_lines(cleaned)
 
     from .iptables import looks_like_iptables, parse_iptables_save
 
@@ -540,8 +604,8 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
     numbered_acl_id: str | None = None
     has_bare_rules = False
 
-    for lineno, raw in enumerate(cleaned.splitlines(), 1):
-        stripped = raw.split("#", 1)[0].split("!", 1)[0]
+    for lineno, raw in enumerate(strict_lines, 1):
+        stripped = _strip_inline_comment(raw, lineno)
         tokens = stripped.split()
         if not tokens:
             continue
@@ -636,9 +700,9 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
         if port_tokens:
             if strict_cisco and [tok.lower() for tok in port_tokens] == ["any"]:
                 raise ValueError(f"line {lineno}: Cisco IOS rules do not accept trailing 'any' port tokens")
-            if [tok.lower() for tok in port_tokens] != ["any"] and proto_span not in _L4_PORT_SPANS:
+            if [tok.lower() for tok in port_tokens] != ["any"] and proto_span not in L4_PORT_SPANS:
                 raise ValueError(f"line {lineno}: destination ports are only valid for TCP/UDP rules")
-        port = parse_port(port_tokens, cisco_only=strict_cisco)
+        port = parse_port(port_tokens, cisco_only=strict_cisco, proto=proto_span)
 
         rule = make_rule(
             rid,

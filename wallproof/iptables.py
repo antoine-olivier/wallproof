@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import shlex
 
-from .models import OptSpan, Rule, Span, require_strict_bool
+from .models import (
+    L4_PORT_SPANS,
+    OptSpan,
+    Rule,
+    Span,
+    require_strict_bool,
+    split_strict_lines,
+    validate_policy_text,
+)
 from .parsers import make_rule, net_range, parse_proto, port_span
 
-_L4_PORT_SPANS: frozenset[Span] = frozenset({(6, 7), (17, 18)})
 _IPT_START_TOKENS: frozenset[str] = frozenset({"-A", "-P", "-I", "-D", "-R", "-N", "-F", "-X"})
 _KNOWN_IPT_TABLES: frozenset[str] = frozenset({"filter", "nat", "mangle", "raw", "security"})
 _BUILTIN_FILTER_CHAINS: frozenset[str] = frozenset({"INPUT", "FORWARD", "OUTPUT"})
@@ -39,7 +46,7 @@ def _check_unspaced_inline_comment(raw: str, lineno: int) -> None:
 
 def looks_like_iptables(cleaned_text: str) -> bool:
     """Return True if non-empty, non-comment policy text uses iptables-save syntax."""
-    for raw in cleaned_text.splitlines():
+    for raw in cleaned_text.replace("\r\n", "\n").split("\n"):
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -51,9 +58,11 @@ def looks_like_iptables(cleaned_text: str) -> bool:
 
 
 def _strict_ascii_port(token: str) -> int:
-    """Parse an ASCII base-10 non-negative integer port token."""
+    """Parse a canonical ASCII base-10 non-negative integer port token (no leading zeros)."""
     if not (token.isascii() and token.isdigit()):
         raise ValueError(f"invalid iptables port value: {token!r}")
+    if len(token) > 1 and token.startswith("0"):
+        raise ValueError(f"iptables port must not contain leading zeros: {token!r}")
     return int(token)
 
 
@@ -236,7 +245,7 @@ def _parse_append_rule(tokens: list[str], lineno: int) -> tuple[str, list[Rule]]
         raise ValueError(f"line {lineno}: -m multiport requires --dports")
     if "comment" in active_modules and not comment_seen:
         raise ValueError(f"line {lineno}: -m comment requires --comment")
-    if dports is not None and proto not in _L4_PORT_SPANS:
+    if dports is not None and proto not in L4_PORT_SPANS:
         raise ValueError(f"line {lineno}: destination port match requires -p tcp or -p udp")
 
     port_list = dports if dports is not None else [(0, 65536)]
@@ -254,6 +263,7 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
     `[pkts:bytes]` per-rule counters, validates every `*filter` rule across all chains, infers
     IPv4 vs IPv6 table family globally, and appends the target chain's `:CHAIN` policy.
     """
+    cleaned = validate_policy_text(text)
     eg = require_strict_bool(egress, "egress")
     if chain is not None:
         if not isinstance(chain, str) or not chain.strip():
@@ -270,7 +280,7 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
     all_filter_families: set[int] = set()
     rules: list[Rule] = []
 
-    for lineno, raw in enumerate(text.splitlines(), 1):
+    for lineno, raw in enumerate(split_strict_lines(cleaned), 1):
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -332,6 +342,10 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
             if chain_name not in _BUILTIN_FILTER_CHAINS and pol != "-":
                 raise ValueError(
                     f"line {lineno}: custom chain ':{chain_name}' cannot have built-in policy '{pol}'"
+                )
+            if chain_name in _BUILTIN_FILTER_CHAINS and pol == "-":
+                raise ValueError(
+                    f"line {lineno}: built-in filter chain ':{chain_name}' must have ACCEPT or DROP policy"
                 )
             if chain_name == target_chain:
                 if pol == "-":

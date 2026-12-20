@@ -5,7 +5,7 @@ from __future__ import annotations
 import ipaddress
 from typing import Any
 
-from .fdd import diff_family, family_rules, shadow_family
+from .fdd import diff_family, family_rules, prep_policy, shadow_family
 from .models import (
     IP,
     PNAME,
@@ -15,8 +15,11 @@ from .models import (
     Rule,
     Span,
     require_strict_bool,
+    require_strict_int,
     validate_af,
+    validate_family_rules,
     validate_max_states,
+    validate_raw_rules,
 )
 
 
@@ -36,16 +39,32 @@ def fmt_witness(
 ) -> dict[str, str] | None:
     """Format a concrete 4-tuple counterexample packet with matching old and new rules."""
     af_val = validate_af(af)
+    require_strict_bool(def_a, "def_a")
+    require_strict_bool(def_b, "def_b")
     if witness is None:
         return None
+    if not isinstance(witness, tuple) or len(witness) != 6:
+        raise ValueError(f"expected 6-tuple witness, got {witness!r}")
 
-    proto, port, src_int, dst_int, idx_a, idx_b = witness
+    proto, port, src_int, dst_int, idx_a, idx_b = (
+        require_strict_int(v, f"witness[{i}]") for i, v in enumerate(witness)
+    )
+    if not 0 <= proto < 256:
+        raise ValueError(f"witness protocol out of range: {proto}")
+    if not 0 <= port < 65536:
+        raise ValueError(f"witness port out of range: {port}")
+    hi_ip = 1 << (32 if af_val == 4 else 128)
+    if not (0 <= src_int < hi_ip and 0 <= dst_int < hi_ip):
+        raise ValueError(f"witness IP out of IPv{af_val} bounds")
+
     src_str = str(IP[af_val](src_int))
     has_l4_port = proto in {6, 17}
     dst_str = f"[{IP[6](dst_int)}]" if (af_val == 6 and has_l4_port) else str(IP[af_val](dst_int))
     proto_str = PNAME.get(proto, str(proto))
 
     def format_decision(rules: list[FamilyRule], idx: int, default_allow: bool) -> str:
+        if idx < -1 or idx >= len(rules):
+            raise ValueError(f"witness rule index {idx} out of bounds for {len(rules)} rules")
         if idx >= 0:
             rid, allow, _ = rules[idx]
         else:
@@ -75,13 +94,16 @@ def _collapse_box_cidrs(
     return [str(net) for net in ipaddress.collapse_addresses(nets)]
 
 
-def _active_families(rules: list[Rule]) -> list[int]:
-    """Evaluate IPv6 whenever any rule is IPv6 (af=6) or dual-stack (af=0).
+def _active_families(rules: list[Rule], def_a: bool = False, def_b: bool = False) -> list[int]:
+    """Evaluate IPv6 whenever any rule is IPv6/dual-stack (af != 4) or default actions differ.
 
-    Evaluating both IPv4 and IPv6 on af=0 rules guarantees equivalence transitivity across
-    mixed-family policies (e.g. 'allow any any' vs 'allow any4 any4').
+    Evaluating IPv6 on af=0 rules AND on asymmetric defaults (`def_a != def_b`) guarantees
+    exact verdicts and strict equivalence transitivity across all 2^88 IPv4 and 2^280 IPv6
+    packet tuples.
     """
-    return [4, 6] if any(rule[2] != 4 for rule in rules) else [4]
+    if any(rule[2] != 4 for rule in rules) or def_a != def_b:
+        return [4, 6]
+    return [4]
 
 
 def run_diff(
@@ -97,10 +119,12 @@ def run_diff(
     require_strict_bool(def_a, "def_a")
     require_strict_bool(def_b, "def_b")
     eg = require_strict_bool(egress, "egress")
+    validate_raw_rules(rules_a)
+    validate_raw_rules(rules_b)
     cidr_axis = 3 if eg else 2
     families: list[dict[str, Any]] = []
 
-    for af in _active_families(rules_a + rules_b):
+    for af in _active_families(rules_a + rules_b, def_a, def_b):
         fa = family_rules(rules_a, af)
         fb = family_rules(rules_b, af)
         res = diff_family(fa, fb, def_a, def_b, af, state_limit)
@@ -134,6 +158,7 @@ def run_shadow(rules: list[Rule], max_states: int = 100000) -> list[dict[str, An
     `af=0` rule is reported DEAD only if it is shadowed in BOTH IPv4 and IPv6.
     """
     state_limit = validate_max_states(max_states)
+    validate_raw_rules(rules)
     families = _active_families(rules)
     tagged: list[Rule] = [(f"{idx}\0{rule[0]}", rule[1], rule[2], rule[3]) for idx, rule in enumerate(rules)]
 
@@ -157,9 +182,11 @@ def run_shadow(rules: list[Rule], max_states: int = 100000) -> list[dict[str, An
         dead.append({
             "af": rule_af,
             "rule": rid,
+            "rule_index": idx,
             "action": hits[0]["action"],
             "cooperative": len(unique_tagged_covers) > 1,
             "shadowed_by": [tag.split("\0", 1)[1] for tag in unique_tagged_covers],
+            "shadowed_by_indices": [int(tag.split("\0", 1)[0]) for tag in unique_tagged_covers],
             "contradictory": any(hit["contradictory"] for hit in hits),
         })
     return dead
@@ -181,10 +208,16 @@ def run_verify(
     """
     state_limit = validate_max_states(max_states)
     require_strict_bool(def_allow, "def_allow")
+    validate_raw_rules(rules)
+    validate_raw_rules(specs)
     if not specs:
         raise ValueError("verify requires at least one invariant specification")
     results: list[dict[str, Any]] = []
     remaining_states = state_limit
+    shared_work_budget = [state_limit * 256]
+
+    fb_cache: dict[int, list[FamilyRule]] = {}
+    prepped_b_cache: dict[int, tuple[list[list[Span]], int, list[int]]] = {}
 
     for rid, want, af_q, box in specs:
         required_afs = [af_q] if af_q else [4, 6]
@@ -194,9 +227,28 @@ def run_verify(
         for af in required_afs:
             if remaining_states <= 0:
                 raise BudgetExceeded()
-            fa = family_rules([spec_rule] + rules, af)
-            fb = family_rules(rules, af)
-            res = diff_family(fa, fb, def_allow, def_allow, af, remaining_states)
+            if af not in fb_cache:
+                fb_val = family_rules(rules, af)
+                validate_family_rules(fb_val, af)
+                hi = 1 << (32 if af == 4 else 128)
+                fb_cache[af] = fb_val
+                prepped_b_cache[af] = prep_policy(
+                    fb_val,
+                    ((0, 256), (0, 65536), (0, hi), (0, hi)),
+                    shared_work_budget,
+                )
+            fb = fb_cache[af]
+            fa = family_rules([spec_rule], af) + fb
+            res = diff_family(
+                fa,
+                fb,
+                def_allow,
+                def_allow,
+                af,
+                remaining_states,
+                _work_budget=shared_work_budget,
+                _prepped_b=prepped_b_cache[af],
+            )
             remaining_states -= max(1, res["states"])
             violations += res["tightened"] if want else res["leaked"]
             if witness is None:

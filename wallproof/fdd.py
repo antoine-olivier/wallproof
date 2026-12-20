@@ -27,6 +27,7 @@ from .models import (
     validate_af,
     validate_family_rules,
     validate_max_states,
+    validate_raw_rules,
 )
 
 WitnessTuple = tuple[int, int, int, int, int, int]
@@ -35,11 +36,14 @@ WitnessTuple = tuple[int, int, int, int, int, int]
 def family_rules(rules: list[Rule], af: int) -> list[FamilyRule]:
     """Filter rules active for IPv4 (4) or IPv6 (6) and materialize full-domain IP spans."""
     af_val = validate_af(af)
+    validate_raw_rules(rules)
     hi = 1 << (32 if af_val == 4 else 128)
     result: list[FamilyRule] = []
     for rid, allow, fam, (proto, port, src, dst) in rules:
         if fam in {0, af_val}:
-            result.append((rid, allow, (proto, port, src or (0, hi), dst or (0, hi))))
+            src_span = (0, hi) if src is None else src
+            dst_span = (0, hi) if dst is None else dst
+            result.append((rid, allow, (proto, port, src_span, dst_span)))
     return result
 
 
@@ -60,15 +64,18 @@ def prune(mask: int, wild: int) -> int:
 
 
 def _bits_to_mask(indices: list[int], total_len: int) -> int:
-    """Build an arbitrary-precision Python bitmask from distinct indices in O(N) time."""
+    """Build an arbitrary-precision Python bitmask from distinct indices sized to max(indices)."""
     if not indices:
         return 0
+    if len(indices) == 1:
+        return 1 << indices[0]
     if total_len <= 64:
         mask = 0
         for idx in indices:
             mask |= 1 << idx
         return mask
-    buf = bytearray((total_len + 7) >> 3)
+    max_idx = max(indices)
+    buf = bytearray((max_idx >> 3) + 1)
     for idx in indices:
         buf[idx >> 3] |= 1 << (idx & 7)
     return int.from_bytes(buf, "little")
@@ -102,10 +109,11 @@ def sweep_events(
     mask: int,
     work_budget: list[int] | None = None,
 ) -> tuple[int, dict[int, int]]:
-    """Run a 1D sweep-line over [lo, hi) for all rules active in `mask` in O(N) time.
+    """Run a 1D sweep-line over [lo, hi) for all rules active in `mask` with memory-bounded work.
 
     Returns `(active_at_lo, toggle_events)` where `toggle_events[x]` XOR-flips the bitmask
-    at every interior rule endpoint `lo < x < hi`.
+    at every interior rule endpoint `lo < x < hi`. Charges actual bigint word allocation against
+    `work_budget` so sparse high-index masks cannot allocate quadratic memory uncharged.
     """
     if not mask:
         return 0, {}
@@ -142,6 +150,13 @@ def sweep_events(
                 ev_idx.setdefault(start, []).append(idx)
             if end < hi:
                 ev_idx.setdefault(end, []).append(idx)
+    if work_budget is not None:
+        words = sum((max(idxs) >> 6) + 1 for idxs in ev_idx.values())
+        if active_idx:
+            words += (max(active_idx) >> 6) + 1
+        work_budget[0] -= words
+        if work_budget[0] < 0:
+            raise BudgetExceeded()
     return _bits_to_mask(active_idx, n_rules), {
         coord: _bits_to_mask(idxs, n_rules) for coord, idxs in ev_idx.items()
     }
@@ -188,27 +203,31 @@ def diff_family(
     def_b: bool,
     af: int,
     max_states: int = 100000,
+    _work_budget: list[int] | None = None,
+    _prepped_b: tuple[list[list[Span]], int, list[int]] | None = None,
 ) -> dict[str, Any]:
     """Prove exact equivalence over 2^88 (IPv4) or 2^280 (IPv6) 4-tuples via leaf-free FDD.
 
     Only internal FDD nodes enter `@lru_cache(maxsize=None)`, so the cache holds strictly at
     most `max_states` entries: leaf evaluations never evict internal states or cause spurious
     BudgetExceeded errors during box collection. Both box collection and per-rule sweep work
-    are strictly bounded against `max_states` to prevent algorithmic DoS.
+    are strictly bounded against `max_states` (or a shared cumulative `_work_budget`) to
+    prevent algorithmic DoS.
     """
     state_limit = validate_max_states(max_states)
     af_val = validate_af(af)
     require_strict_bool(def_a, "def_a")
     require_strict_bool(def_b, "def_b")
     validate_family_rules(rules_a, af_val)
-    validate_family_rules(rules_b, af_val)
+    if _prepped_b is None:
+        validate_family_rules(rules_b, af_val)
     hi = 1 << (32 if af_val == 4 else 128)
     bounds = (256, 65536, hi, hi)
     unit_vol = [256 * 65536 * hi * hi, 65536 * hi * hi, hi * hi, hi, 1]
     full_box: FullBox4D = ((0, 256), (0, 65536), (0, hi), (0, hi))
 
     budget = [state_limit]
-    work_budget = [state_limit * 256]
+    work_budget = _work_budget if _work_budget is not None else [state_limit * 256]
     collect_budget = [state_limit]
     leak_boxes: list[FullBox4D] = []
     tight_boxes: list[FullBox4D] = []
@@ -216,14 +235,19 @@ def diff_family(
     tight_truncated = False
 
     iv_a, act_a, wild_a = prep_policy(rules_a, full_box, work_budget)
-    iv_b, act_b, wild_b = prep_policy(rules_b, full_box, work_budget)
+    iv_b, act_b, wild_b = _prepped_b if _prepped_b is not None else prep_policy(rules_b, full_box, work_budget)
 
     def is_leaf(dim: int, mask_a: int, mask_b: int) -> bool:
         return mask_a == (mask_a & wild_a[dim]) and mask_b == (mask_b & wild_b[dim])
 
+    @functools.lru_cache(maxsize=min(state_limit * 2, 200000))
+    def sweep_side(is_b: bool, dim: int, mask: int) -> tuple[int, dict[int, int]]:
+        iv_side = iv_b[dim] if is_b else iv_a[dim]
+        return sweep_events(0, bounds[dim], iv_side, mask, work_budget)
+
     def sweep_dim(dim: int, mask_a: int, mask_b: int) -> Iterator[tuple[int, int, int, int]]:
-        cur_a, ev_a = sweep_events(0, bounds[dim], iv_a[dim], mask_a, work_budget)
-        cur_b, ev_b = sweep_events(0, bounds[dim], iv_b[dim], mask_b, work_budget)
+        cur_a, ev_a = sweep_side(False, dim, mask_a)
+        cur_b, ev_b = sweep_side(True, dim, mask_b)
         pos = 0
         for nxt in sorted(ev_a.keys() | ev_b.keys()) + [bounds[dim]]:
             yield pos, nxt, prune(cur_a, wild_a[dim + 1]), prune(cur_b, wild_b[dim + 1])
@@ -343,6 +367,7 @@ def shadow_family(rules: list[FamilyRule], af: int, max_states: int = 100000) ->
 
     intervals = [[rule[2][dim] for rule in rules] for dim in range(4)]
     budget = [state_limit]
+    work_budget = [state_limit * 256]
 
     first_by_box: dict[FullBox4D, int] = {}
     reps: list[int] = []
@@ -422,7 +447,7 @@ def shadow_family(rules: list[FamilyRule], af: int, max_states: int = 100000) ->
         @functools.lru_cache(maxsize=None)
         def cover_node(dim: int, mask: int) -> tuple[bool, int]:
             tick(budget)
-            cur, events = sweep_events(rbox[dim][0], rbox[dim][1], intervals[dim], mask)
+            cur, events = sweep_events(rbox[dim][0], rbox[dim][1], intervals[dim], mask, work_budget)
             used_mask = 0
             for nxt in sorted(events) + [rbox[dim][1]]:
                 covered, sub_used = cover(dim + 1, prune(cur, cover_wild[dim + 1]))
@@ -464,12 +489,11 @@ def shadow_family(rules: list[FamilyRule], af: int, max_states: int = 100000) ->
                 rep_dead_used[idx] = used_mask
 
         if is_covered:
-            covering_rules: list[FamilyRule] = []
-            rem_used = used_mask
-            while rem_used:
-                bit = rem_used & -rem_used
-                rem_used &= rem_used - 1
-                covering_rules.append(rules[bit.bit_length() - 1])
+            cover_count = used_mask.bit_count()
+            work_budget[0] -= cover_count
+            if work_budget[0] < 0:
+                raise BudgetExceeded()
+            covering_rules = [rules[cidx] for cidx in _iter_set_bits(used_mask)]
             dead.append({
                 "af": af_val,
                 "rule": rid,

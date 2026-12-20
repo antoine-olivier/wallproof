@@ -38,7 +38,7 @@ PNAME: dict[int, str] = {
     span[0]: name for name, span in PROTOS.items() if span[1] == span[0] + 1
 }
 
-# Cisco IOS symbolic destination port aliases.
+# Cisco IOS symbolic destination port aliases and their valid L4 protocol sets.
 PORTS: dict[str, int] = {
     "ftp-data": 20,
     "ftp": 21,
@@ -67,6 +67,43 @@ PORTS: dict[str, int] = {
     "ldaps": 636,
     "non500-isakmp": 4500,
 }
+
+# Protocol compatibility for Cisco IOS symbolic ports: TCP (6), UDP (17), or both.
+PORT_PROTOS: dict[str, frozenset[int]] = {
+    "ftp-data": frozenset({6}),
+    "ftp": frozenset({6}),
+    "ssh": frozenset({6}),
+    "telnet": frozenset({6}),
+    "smtp": frozenset({6}),
+    "tacacs": frozenset({6, 17}),
+    "domain": frozenset({6, 17}),
+    "dns": frozenset({6, 17}),
+    "bootps": frozenset({17}),
+    "bootpc": frozenset({17}),
+    "tftp": frozenset({17}),
+    "http": frozenset({6}),
+    "www": frozenset({6}),
+    "pop3": frozenset({6}),
+    "ntp": frozenset({17}),
+    "imap": frozenset({6}),
+    "imap4": frozenset({6}),
+    "snmp": frozenset({17}),
+    "snmptrap": frozenset({17}),
+    "bgp": frozenset({6}),
+    "ldap": frozenset({6, 17}),
+    "https": frozenset({6}),
+    "isakmp": frozenset({17}),
+    "syslog": frozenset({17}),
+    "ldaps": frozenset({6}),
+    "non500-isakmp": frozenset({17}),
+}
+
+L4_PORT_SPANS: frozenset[Span] = frozenset({(6, 7), (17, 18)})
+
+# Exotic control/Unicode line breaks split by str.splitlines() but ignored by C fgets().
+_FORBIDDEN_LINE_SEPS: frozenset[str] = frozenset(
+    {"\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"}
+)
 
 # Stateful or L3-option keywords outside our stateless 4-tuple model; must fail closed.
 UNSUP: frozenset[str] = frozenset({
@@ -135,6 +172,69 @@ def tick(budget: list[int]) -> None:
     budget[0] -= 1
     if budget[0] < 0:
         raise BudgetExceeded()
+
+
+def validate_policy_text(text: str) -> str:
+    """Validate raw policy text type, byte ceiling, NUL bytes, and strip UTF-8 BOM."""
+    if not isinstance(text, str):
+        raise ValueError(f"expected policy text string, got {type(text).__name__}")
+    if len(text.encode("utf-8")) > MAX_INPUT_BYTES:
+        raise ValueError(f"policy input exceeds {MAX_INPUT_BYTES} byte safety limit")
+    if "\x00" in text:
+        raise ValueError("NUL byte is not allowed in policy input")
+    return text.lstrip("\ufeff")
+
+
+def split_strict_lines(text: str) -> list[str]:
+    """Split policy text strictly on LF/CRLF; fail closed on exotic Unicode/control separators.
+
+    Python's str.splitlines() splits on form feed (\\x0c), \\x1c-\\x1e, NEL (\\x85), U+2028,
+    U+2029, and bare \\r, whereas C fgets()-based parsers (iptables-restore) split only on \\n.
+    Rejecting those separators prevents Trojan-line comment smuggling and SARIF line skew.
+    """
+    for ch in _FORBIDDEN_LINE_SEPS:
+        if ch in text:
+            raise ValueError(f"unsupported control or Unicode line separator U+{ord(ch):04X} in policy input")
+    normalized = text.replace("\r\n", "\n")
+    if "\r" in normalized:
+        raise ValueError("bare carriage return '\\r' is not allowed in policy input")
+    return normalized.split("\n")
+
+
+def validate_raw_rules(rules: list[Rule]) -> None:
+    """Validate top-level Rule tuples passed to direct Python APIs (strict af, bool, spans)."""
+    if not isinstance(rules, (list, tuple)):
+        raise ValueError(f"expected rule sequence, got {type(rules).__name__}")
+    for idx, item in enumerate(rules):
+        if type(item) is not tuple or len(item) != 4:
+            raise ValueError(f"rule[{idx}]: expected 4-tuple (id, allow, af, box)")
+        rid, allow, fam, box = item
+        if not isinstance(rid, str):
+            raise ValueError(f"rule[{idx}]: rule id must be str, got {type(rid).__name__}")
+        if type(allow) is not bool:
+            raise ValueError(f"rule {rid}: allow must be strict bool, got {type(allow).__name__}")
+        if type(fam) is not int or fam not in {0, 4, 6}:
+            raise ValueError(f"rule {rid}: unsupported IP family {fam!r} (expected 0, 4, or 6)")
+        if type(box) is not tuple or len(box) != 4:
+            raise ValueError(f"rule {rid}: expected 4D box tuple")
+        proto, port, src, dst = box
+        for dim, span, limit in ((0, proto, 256), (1, port, 65536)):
+            if type(span) is not tuple or len(span) != 2:
+                raise ValueError(f"rule {rid}: invalid span on dim {dim}: {span!r}")
+            lo, hi = span
+            if type(lo) is not int or type(hi) is not int or not 0 <= lo < hi <= limit:
+                raise ValueError(f"rule {rid}: invalid half-open span ({lo!r}, {hi!r}) on dim {dim}")
+        ip_limit = 1 << (32 if fam == 4 else 128)
+        for dim, span in ((2, src), (3, dst)):
+            if span is None:
+                continue
+            if fam == 0:
+                raise ValueError(f"rule {rid}: dual-stack af=0 rule cannot carry explicit IP span on dim {dim}")
+            if type(span) is not tuple or len(span) != 2:
+                raise ValueError(f"rule {rid}: invalid IP span on dim {dim}: {span!r} (use None for wildcard)")
+            lo, hi = span
+            if type(lo) is not int or type(hi) is not int or not 0 <= lo < hi <= ip_limit:
+                raise ValueError(f"rule {rid}: invalid half-open IP span ({lo!r}, {hi!r}) on dim {dim}")
 
 
 def validate_family_rules(rules: list[FamilyRule], af: int) -> None:
