@@ -9,6 +9,31 @@ from .parsers import make_rule, net_range, parse_proto, port_span
 
 _L4_PORT_SPANS: frozenset[Span] = frozenset({(6, 7), (17, 18)})
 _IPT_START_TOKENS: frozenset[str] = frozenset({"-A", "-P", "-I", "-D", "-R", "-N", "-F", "-X"})
+_KNOWN_IPT_TABLES: frozenset[str] = frozenset({"filter", "nat", "mangle", "raw", "security"})
+
+
+def _check_unspaced_inline_comment(raw: str, lineno: int) -> None:
+    """Reject unspaced '#' characters outside quotes (e.g. '-j ACCEPT#x')."""
+    quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(raw):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            continue
+        if ch == "#":
+            if idx > 0 and not raw[idx - 1].isspace():
+                raise ValueError(f"line {lineno}: inline '#' comment must be preceded by whitespace")
+            return
 
 
 def looks_like_iptables(cleaned_text: str) -> bool:
@@ -247,13 +272,14 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
         if not stripped or stripped.startswith("#"):
             continue
 
+        _check_unspaced_inline_comment(raw, lineno)
         no_comment = stripped.split("#", 1)[0].strip()
         if no_comment.startswith("*"):
             if current_table is not None:
                 raise ValueError(f"line {lineno}: table '*{current_table}' missing COMMIT before {no_comment}")
-            table_name = no_comment[1:].strip()
-            if not table_name or not table_name.isascii() or not table_name.isalpha():
-                raise ValueError(f"line {lineno}: invalid iptables table header {no_comment!r}")
+            table_name = no_comment[1:]
+            if table_name not in _KNOWN_IPT_TABLES:
+                raise ValueError(f"line {lineno}: invalid or unsupported iptables table header {no_comment!r}")
             if table_name in seen_tables:
                 raise ValueError(f"line {lineno}: duplicate iptables table '*{table_name}'")
             seen_tables.add(table_name)
@@ -323,7 +349,6 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
                 if rule[2] != 0:
                     all_filter_families.add(rule[2])
             if rule_chain == target_chain:
-                target_chain_seen = True
                 rules.extend(parsed_rules)
             continue
 
@@ -333,8 +358,8 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
         raise ValueError(f"truncated iptables-save table '*{current_table}': missing COMMIT")
     if "filter" not in seen_tables:
         raise ValueError("iptables-save input missing required '*filter' table")
-    if not target_chain_seen:
-        raise ValueError(f"chain '{target_chain}' not found in iptables-save '*filter' table")
+    if not target_chain_seen or target_policy is None:
+        raise ValueError(f"chain '{target_chain}' missing required built-in ACCEPT/DROP policy in '*filter'")
 
     if len(all_filter_families) > 1:
         raise ValueError("mixed IPv4 and IPv6 rules in single iptables-save file")

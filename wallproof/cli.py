@@ -125,6 +125,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--chain is not supported for demo")
     if args.egress and args.cmd == "demo":
         parser.error("--egress is not supported for demo")
+    if args.default is not None and args.cmd == "demo":
+        parser.error("--default is not supported for demo")
     if args.cmd == "shadow" and any(
         flag is not None for flag in (args.default, args.default_old, args.default_new)
     ):

@@ -17,6 +17,7 @@ from typing import Any, Iterator
 
 from .models import (
     MAX_COLLECT_BOXES,
+    BudgetExceeded,
     FamilyRule,
     FullBox4D,
     Rule,
@@ -228,38 +229,91 @@ def diff_family(
 def shadow_family(rules: list[FamilyRule], af: int, max_states: int = 100000) -> list[dict[str, Any]]:
     """Detect single and cooperatively shadowed dead rules within one IP family.
 
-    For each rule `idx`, restricts the 4D FDD to `rule[idx]`'s exact box and proves whether
-    the union of strictly earlier overlapping rules covers 100% of that box, tracking the
-    exact subset of earlier rules that actually win at least one sub-box.
+    Uses an O(N log N) minimum-overlap-axis sweep-line over unique 4D boxes (strictly bounded
+    by `max_states`) to avoid quadratic scans on disjoint or duplicate rules, then restricts
+    the 4D FDD to each rule's exact box to compute its exact covering subset.
     """
     state_limit = validate_max_states(max_states)
     af_val = validate_af(af)
+    if not rules:
+        return []
+    if len(rules) > state_limit:
+        raise BudgetExceeded()
+
     intervals = [[rule[2][dim] for rule in rules] for dim in range(4)]
     budget = [state_limit]
-    dead: list[dict[str, Any]] = []
 
-    for idx, (rid, allow, rbox) in enumerate(rules):
-        tick(budget)
-        prev_mask = 0
-        for earlier_idx in range(idx):
-            earlier_box = rules[earlier_idx][2]
-            if all(earlier_box[d][0] < rbox[d][1] and earlier_box[d][1] > rbox[d][0] for d in range(4)):
-                prev_mask |= 1 << earlier_idx
-                if all(earlier_box[d][0] <= rbox[d][0] and earlier_box[d][1] >= rbox[d][1] for d in range(4)):
-                    break
-        if not prev_mask:
+    first_by_box: dict[FullBox4D, int] = {}
+    reps: list[int] = []
+    dup_of: dict[int, int] = {}
+    for idx, rule in enumerate(rules):
+        rbox = rule[2]
+        prev_same = first_by_box.get(rbox)
+        if prev_same is None:
+            first_by_box[rbox] = idx
+            reps.append(idx)
+        else:
+            dup_of[idx] = prev_same
+
+    best_dim = 0
+    best_pairs = -1
+    for dim in range(4):
+        events_1d: list[tuple[int, int]] = []
+        dim_iv = intervals[dim]
+        for idx in reps:
+            lo, hi = dim_iv[idx]
+            events_1d.append((lo, 1))
+            events_1d.append((hi, 0))
+        events_1d.sort()
+        active_cnt = 0
+        pair_cnt = 0
+        for _coord, kind in events_1d:
+            if kind == 0:
+                active_cnt -= 1
+            else:
+                pair_cnt += active_cnt
+                active_cnt += 1
+        if best_pairs < 0 or pair_cnt < best_pairs:
+            best_pairs = pair_cnt
+            best_dim = dim
+
+    sweep: list[tuple[int, int, int]] = []
+    dim_iv = intervals[best_dim]
+    for idx in reps:
+        lo, hi = dim_iv[idx]
+        sweep.append((lo, 1, idx))
+        sweep.append((hi, 0, idx))
+    sweep.sort()
+
+    other_dims = tuple(d for d in range(4) if d != best_dim)
+    prev_masks: dict[int, int] = {}
+    active_reps: set[int] = set()
+    for _coord, kind, idx in sweep:
+        if kind == 0:
+            active_reps.remove(idx)
             continue
+        box_i = rules[idx][2]
+        for other in active_reps:
+            tick(budget)
+            box_o = rules[other][2]
+            if all(box_o[d][0] < box_i[d][1] and box_o[d][1] > box_i[d][0] for d in other_dims):
+                if other < idx:
+                    prev_masks[idx] = prev_masks.get(idx, 0) | (1 << other)
+                else:
+                    prev_masks[other] = prev_masks.get(other, 0) | (1 << idx)
+        active_reps.add(idx)
 
+    def _prove_cover(rbox: FullBox4D, prev_mask: int) -> tuple[bool, int]:
         cover_wild = [prev_mask] * 5
         for dim in range(3, -1, -1):
             r_lo, r_hi = rbox[dim]
-            dim_iv = intervals[dim]
+            d_iv = intervals[dim]
             mask_d = 0
             rem = cover_wild[dim + 1]
             while rem:
                 bit = rem & -rem
                 rem &= rem - 1
-                e_lo, e_hi = dim_iv[bit.bit_length() - 1]
+                e_lo, e_hi = d_iv[bit.bit_length() - 1]
                 if e_lo <= r_lo and e_hi >= r_hi:
                     mask_d |= bit
             cover_wild[dim] = mask_d
@@ -279,11 +333,35 @@ def shadow_family(rules: list[FamilyRule], af: int, max_states: int = 100000) ->
 
         def cover(dim: int, mask: int) -> tuple[bool, int]:
             if mask == (mask & cover_wild[dim]):
-                # Leaf: covered iff at least one earlier wildcard rule remains active.
                 return (mask != 0), mask
             return cover_node(dim, mask)
 
-        is_covered, used_mask = cover(0, prune(prev_mask, cover_wild[0]))
+        return cover(0, prune(prev_mask, cover_wild[0]))
+
+    dead: list[dict[str, Any]] = []
+    rep_dead_used: dict[int, int] = {}
+    dup_cached_used: dict[int, int] = {}
+
+    for idx, (rid, allow, rbox) in enumerate(rules):
+        tick(budget)
+        base_idx = dup_of.get(idx)
+        if base_idx is not None:
+            if base_idx in rep_dead_used:
+                is_covered, used_mask = True, rep_dead_used[base_idx]
+            elif base_idx in dup_cached_used:
+                is_covered, used_mask = True, dup_cached_used[base_idx]
+            else:
+                dup_prev = prev_masks.get(base_idx, 0) | (1 << base_idx)
+                is_covered, used_mask = _prove_cover(rbox, dup_prev)
+                dup_cached_used[base_idx] = used_mask
+        else:
+            prev_mask = prev_masks.get(idx, 0)
+            if not prev_mask:
+                continue
+            is_covered, used_mask = _prove_cover(rbox, prev_mask)
+            if is_covered:
+                rep_dead_used[idx] = used_mask
+
         if is_covered:
             covering_rules: list[FamilyRule] = []
             rem_used = used_mask

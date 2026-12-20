@@ -40,6 +40,8 @@ def net_range(cidr: Any, require_prefix: bool = False) -> tuple[Span, int]:
         _addr_part, prefix_part = cidr.split("/", 1)
         if not (prefix_part.isascii() and prefix_part.isdigit()):
             raise ValueError(f"AWS CIDR prefix must be a numeric bit length, got {cidr!r}")
+        if len(prefix_part) > 1 and prefix_part.startswith("0"):
+            raise ValueError(f"AWS CIDR prefix must not contain leading zeros: {cidr!r}")
     net = ipaddress.ip_network(cidr, strict=False)
     return (int(net.network_address), int(net.broadcast_address) + 1), net.version
 
@@ -53,13 +55,15 @@ def port_span(lo: int, hi: int) -> Span:
     return (lo_int, hi_int + 1)
 
 
-def parse_proto(token: Any, allow_minus_one: bool = False) -> Span:
+def parse_proto(token: Any, allow_minus_one: bool = False, aws_mode: bool = False) -> Span:
     """Parse a protocol name or numeric ID (0..255) into a half-open span."""
     if isinstance(token, bool) or not isinstance(token, (str, int)):
         raise ValueError(f"invalid protocol: {token!r}")
     key = str(token).lower()
-    if key == "-1" and not allow_minus_one:
+    if key == "-1" and not (allow_minus_one or aws_mode):
         raise ValueError(f"invalid protocol: {token}")
+    if aws_mode and key in {"any", "ip", "ipv6", "all"}:
+        raise ValueError(f"invalid AWS protocol token: {token!r}")
     if key in PROTOS:
         return PROTOS[key]
     if key.isascii() and key.isdigit():
@@ -79,15 +83,21 @@ def _port_number(token: str) -> int:
     raise ValueError(f"invalid port token: {token}")
 
 
-def parse_port(tokens: list[str]) -> Span:
+def parse_port(tokens: list[str], cisco_only: bool = False) -> Span:
     """Parse empty/any, single port, a-b range, or Cisco eq/gt/lt/range port clauses."""
-    if not tokens or [tok.lower() for tok in tokens] == ["any"]:
+    if not tokens:
+        return (0, 65536)
+    if [tok.lower() for tok in tokens] == ["any"]:
+        if cisco_only:
+            raise ValueError("Cisco IOS rules do not accept trailing 'any' port tokens")
         return (0, 65536)
 
     op = tokens[0].lower()
     rest = tokens[1:]
 
     if not rest:
+        if cisco_only:
+            raise ValueError(f"Cisco IOS port clause requires eq/gt/lt/range, got '{tokens[0]}'")
         if "-" in op:
             lo_tok, hi_tok = op.split("-", 1)
             return port_span(_port_number(lo_tok), _port_number(hi_tok))
@@ -149,7 +159,12 @@ def parse_addr(
         raise ValueError(f"IPv6 scope IDs are not supported in stateless rules: {ip_tok!r}")
     addr = ipaddress.ip_address(ip_tok)
 
-    if cisco and not is_host and addr.version == 4:
+    if cisco and not is_host:
+        if addr.version == 6:
+            raise ValueError(
+                f"bare IPv6 address '{ip_tok}' in Cisco rule requires 'host' or /prefix "
+                "(IPv6 wildcards are not supported)"
+            )
         if nxt >= len(tokens):
             raise ValueError(
                 f"bare IPv4 address '{ip_tok}' in Cisco rule requires 'host' or a contiguous wildcard mask"
@@ -253,7 +268,7 @@ def _parse_aws_nacl(entries: list[Any], egress: bool) -> list[Rule]:
             if ic_type != -1 or ic_code != -1:
                 raise ValueError(f"unsupported specific ICMP type/code: {ic_type}/{ic_code}")
 
-        proto = parse_proto(entry["Protocol"], allow_minus_one=True)
+        proto = parse_proto(entry["Protocol"], aws_mode=True)
         has_port_range = "PortRange" in entry and entry["PortRange"] is not None
         if has_port_range:
             if proto not in _L4_PORT_SPANS:
@@ -322,7 +337,7 @@ def _parse_aws_sg(perms: list[Any], egress: bool) -> list[Rule]:
         if "IpProtocol" not in perm:
             raise ValueError(f"AWS SG permission #{perm_idx} missing required IpProtocol")
 
-        proto = parse_proto(perm["IpProtocol"], allow_minus_one=True)
+        proto = parse_proto(perm["IpProtocol"], aws_mode=True)
         port = _parse_aws_sg_ports(perm, proto, perm_idx)
 
         ip_ranges = perm.get("IpRanges", [])
@@ -390,9 +405,14 @@ def parse_aws_json(doc: Any, egress: bool = False) -> list[Rule]:
             return _parse_aws_nacl(doc["Entries"], eg)
 
         sg_key = "IpPermissionsEgress" if eg else "IpPermissions"
+        other_sg_key = "IpPermissions" if eg else "IpPermissionsEgress"
         if sg_key in doc:
             if not isinstance(doc[sg_key], list):
                 raise ValueError(f"AWS SG {sg_key} must be a list")
+            if other_sg_key in doc:
+                if not isinstance(doc[other_sg_key], list):
+                    raise ValueError(f"AWS SG {other_sg_key} must be a list")
+                _parse_aws_sg(doc[other_sg_key], not eg)
             return _parse_aws_sg(doc[sg_key], eg)
     except (KeyError, TypeError, AttributeError, OverflowError) as err:
         raise ValueError(f"malformed AWS JSON: {err}") from None
@@ -484,6 +504,7 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
     current_af: int | None = None
     seen_named_afs: set[int] = set()
     numbered_acl_id: str | None = None
+    has_bare_rules = False
 
     for lineno, raw in enumerate(cleaned.splitlines(), 1):
         stripped = raw.split("#", 1)[0].split("!", 1)[0]
@@ -493,8 +514,8 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
         lower = [tok.lower() for tok in tokens]
 
         if lower[0] in {"ip", "ipv6"} and len(lower) >= 2 and lower[1] == "access-list":
-            if numbered_acl_id is not None:
-                raise ValueError(f"line {lineno}: cannot mix numbered and named Cisco access-lists")
+            if numbered_acl_id is not None or has_bare_rules:
+                raise ValueError(f"line {lineno}: cannot mix bare or numbered rules with named Cisco access-lists")
             if lower[0] == "ip" and len(lower) == 4 and lower[2] == "extended":
                 hdr_af = 4
             elif lower[0] == "ipv6" and len(lower) == 3 and lower[2] not in {"standard", "extended"}:
@@ -528,8 +549,8 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
 
         if is_numbered_acl:
             assert acl_num_tok is not None
-            if seen_named_afs:
-                raise ValueError(f"line {lineno}: cannot mix named and numbered Cisco access-lists")
+            if seen_named_afs or has_bare_rules:
+                raise ValueError(f"line {lineno}: cannot mix named or bare rules with numbered Cisco access-lists")
             if not (acl_num_tok.isascii() and acl_num_tok.isdigit()):
                 raise ValueError(f"line {lineno}: invalid Cisco numbered access-list ID {acl_num_tok!r}")
             acl_num = int(acl_num_tok)
@@ -540,6 +561,10 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
                     f"line {lineno}: multiple numbered Cisco access-lists ({numbered_acl_id} vs {acl_num_tok})"
                 )
             numbered_acl_id = acl_num_tok
+        elif current_af is None:
+            if numbered_acl_id is not None:
+                raise ValueError(f"line {lineno}: cannot mix numbered Cisco access-list with bare rules")
+            has_bare_rules = True
 
         if lower[-1] in {"log", "log-input"}:
             tokens = tokens[:-1]
@@ -555,6 +580,14 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
         if action not in {"allow", "permit", "deny", "drop"}:
             raise ValueError(f"line {lineno}: invalid rule action '{tokens[pos]}'")
 
+        in_cisco_acl = current_af is not None or is_numbered_acl
+        if in_cisco_acl and action not in {"permit", "deny"}:
+            raise ValueError(f"line {lineno}: Cisco access-list only supports 'permit'/'deny', got '{tokens[pos]}'")
+
+        strict_cisco = in_cisco_acl or action == "permit"
+        if strict_cisco and seq_num is not None and seq_num <= 0:
+            raise ValueError(f"line {lineno}: Cisco IOS sequence number must be >= 1, got {seq_num}")
+
         is_cisco = action in {"permit", "deny"}
         proto_span = parse_proto(tokens[pos + 1], allow_minus_one=False)
         proto_family = _PROTO_FAMILY.get(lower[pos + 1], 0)
@@ -566,9 +599,12 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
         src, saf, nxt = parse_addr(tokens, pos + 2, is_src=True, cisco=is_cisco)
         dst, daf, nxt = parse_addr(tokens, nxt, is_src=False, cisco=is_cisco)
         port_tokens = tokens[nxt:]
-        if port_tokens and [tok.lower() for tok in port_tokens] != ["any"] and proto_span not in _L4_PORT_SPANS:
-            raise ValueError(f"line {lineno}: destination ports are only valid for TCP/UDP rules")
-        port = parse_port(port_tokens)
+        if port_tokens:
+            if strict_cisco and [tok.lower() for tok in port_tokens] == ["any"]:
+                raise ValueError(f"line {lineno}: Cisco IOS rules do not accept trailing 'any' port tokens")
+            if [tok.lower() for tok in port_tokens] != ["any"] and proto_span not in _L4_PORT_SPANS:
+                raise ValueError(f"line {lineno}: destination ports are only valid for TCP/UDP rules")
+        port = parse_port(port_tokens, cisco_only=strict_cisco)
 
         rule = make_rule(
             rid,

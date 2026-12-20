@@ -51,9 +51,9 @@ def fmt_witness(
         return f"{'ALLOW' if allow else 'DENY'} {rid}"
 
     packet_str = (
-        f"{src_str} -> {dst_str}/{proto_str}"
-        if proto in {1, 58}
-        else f"{src_str} -> {dst_str}:{port}/{proto_str}"
+        f"{src_str} -> {dst_str}:{port}/{proto_str}"
+        if proto in {6, 17}
+        else f"{src_str} -> {dst_str}/{proto_str}"
     )
     return {
         "packet": packet_str,
@@ -179,7 +179,7 @@ def run_verify(
     results: list[dict[str, Any]] = []
 
     for rid, want, af_q, box in specs:
-        required_afs = [af_q] if af_q else _active_families(rules)
+        required_afs = [af_q] if af_q else [4, 6]
         spec_rule: Rule = (rid, want, af_q, box)
         violations = 0
         witness: dict[str, str] | None = None
