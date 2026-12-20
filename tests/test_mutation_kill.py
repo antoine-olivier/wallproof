@@ -1,7 +1,7 @@
 """Deterministic in-memory AST self-mutation testing suite (100% real-suite kill-rate gate).
 
 Verifies non-circular fault detection across wallproof's REAL test suite (zero private helpers):
-52 surgical semantic bugs are injected across ALL 8 production modules in memory (zero files
+54 surgical semantic bugs are injected across ALL 8 production modules in memory (zero files
 touched on disk), and every single mutant must be KILLED by real `unittest.TestCase` methods
 dynamically loaded from the main test suite (0 surviving mutants allowed).
 """
@@ -518,14 +518,36 @@ def _disable_ipt_non_comment_quote_guard(fn: ast.FunctionDef) -> bool:
 
 
 def _disable_analysis_af0_ipt_policy_guard(fn: ast.FunctionDef) -> bool:
-    """Weaken `is_terminal_for_af` in `run_shadow` so forged af=0 IPT:INPUT:POLICY is skipped."""
+    """Weaken `is_terminal_for_af` in `run_shadow` so forged IPT:INPUT:POLICY is skipped."""
     for node in ast.walk(fn):
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name) and target.id == "is_terminal_for_af":
-                    if isinstance(node.value, ast.BoolOp) and len(node.value.values) >= 2:
-                        node.value = node.value.values[1]
+                    if isinstance(node.value, ast.BoolOp) and len(node.value.values) >= 3:
+                        node.value = node.value.values[2]
                         return True
+    return False
+
+
+def _disable_ipt_reserved_target_chain_guard(fn: ast.FunctionDef) -> bool:
+    """Disable `_IPT_RESERVED_TARGETS` check in `parse_iptables_save` (allows custom :DROP chain)."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Compare) and any(
+            isinstance(c, ast.Name) and c.id == "_IPT_RESERVED_TARGETS" for c in node.comparators
+        ):
+            node.ops = [ast.In()]
+            node.comparators = [ast.Tuple(elts=[], ctx=ast.Load())]
+            return True
+    return False
+
+
+def _disable_svg_global_unique_check(fn: ast.FunctionDef) -> bool:
+    """Disable `if cand not in used:` global collision check in `_disambiguate_labels`."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
+            if isinstance(node.test.left, ast.Name) and node.test.left.id == "cand":
+                node.test = ast.Constant(value=True)
+                return True
     return False
 
 
@@ -610,7 +632,7 @@ def _disable_cli_chain_requires_iptables(fn: ast.FunctionDef) -> bool:
 
 class SelfMutationKillRateTests(unittest.TestCase):
     def test_surgical_ast_mutants_across_all_8_modules_killed_by_real_suite(self) -> None:
-        """Verify 52/52 injected semantic bugs across ALL 8 production modules are killed by real tests."""
+        """Verify 54/54 injected semantic bugs across ALL 8 production modules are killed by real tests."""
         mutants: list[
             tuple[
                 str,
@@ -839,6 +861,14 @@ class SelfMutationKillRateTests(unittest.TestCase):
              _disable_port_ascii_guard,
              "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
              "test_v9_p0_af0_ipt_policy_chain_comment_and_kelvin_ascii_rejected"),
+            ("M53_ipt_reserved_ch", mod_iptables, "iptables.py", "parse_iptables_save",
+             _disable_ipt_reserved_target_chain_guard,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_v10_p1_iptables_banner_reserved_chain_cisco_remark_aws_meta_and_port_ascii"),
+            ("M54_svg_global_uniq", mod_svg, "svg.py", "_disambiguate_labels",
+             _disable_svg_global_unique_check,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_v10_p1_ipt_provenance_svg_global_unique_compact_shadow_and_sarif_strict"),
         ]
 
         covered_modules = {filename for _, _, filename, _, _, _, _, _ in mutants}

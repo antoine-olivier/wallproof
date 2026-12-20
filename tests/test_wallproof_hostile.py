@@ -196,12 +196,13 @@ class CiscoIOSHostileParserTests(unittest.TestCase):
          remark allow web traffic
          10 remark numbered remark with log
          15 permit tcp any any eq https ! inline comment
-        access-list 101 remark legacy remark
         ipv6 access-list PROD_V6
          20 permit tcp 2001:db8::/32 any6 eq 443 # inline hash
         """
         rules = wallproof.parse_policy(text)
         self.assertEqual([r[0] for r in rules], ["#15", "#20"])
+        numbered = wallproof.parse_policy("access-list 101 remark legacy remark\naccess-list 101 permit ip any any\n")
+        self.assertEqual(len(numbered), 1)
 
     def test_cisco_numbered_and_extended_prefixes(self) -> None:
         a = wallproof.parse_policy("access-list 101 permit tcp any any eq 443\naccess-list 101 extended deny ip any any")
@@ -756,11 +757,11 @@ class VerifierHardeningAndInvariantsTests(unittest.TestCase):
 
     def test_p1_malformed_aws_json_raises_value_error_not_crash(self) -> None:
         cases = [
-            '{"Entries":[{"Protocol":"6","RuleAction":"allow","CidrBlock":"10.0.0.0/8"}]}',
-            '{"Entries":[{"RuleNumber":100,"Protocol":"6","RuleAction":null,"CidrBlock":"10.0.0.0/8"}]}',
-            '{"Entries":[{"RuleNumber":100,"RuleAction":"allow","CidrBlock":"10.0.0.0/8"}]}',
-            '{"Entries":[{"RuleNumber":100,"Protocol":"6","RuleAction":"allow","CidrBlock":"10.0.0.0/8","PortRange":{"From":443}}]}',
-            '{"Entries":[{"RuleNumber":100,"Protocol":"1","RuleAction":"allow","CidrBlock":"10.0.0.0/8","IcmpTypeCode":{"Type":null,"Code":null}}]}',
+            '{"Entries":[{"Protocol":"6","RuleAction":"allow","Egress":false,"CidrBlock":"10.0.0.0/8","PortRange":{"From":80,"To":80}}]}',
+            '{"Entries":[{"RuleNumber":100,"Protocol":"6","RuleAction":null,"Egress":false,"CidrBlock":"10.0.0.0/8","PortRange":{"From":80,"To":80}}]}',
+            '{"Entries":[{"RuleNumber":100,"RuleAction":"allow","Egress":false,"CidrBlock":"10.0.0.0/8"}]}',
+            '{"Entries":[{"RuleNumber":100,"Protocol":"6","RuleAction":"allow","Egress":false,"CidrBlock":"10.0.0.0/8","PortRange":{"From":443}}]}',
+            '{"Entries":[{"RuleNumber":100,"Protocol":"1","RuleAction":"allow","Egress":false,"CidrBlock":"10.0.0.0/8","IcmpTypeCode":{"Type":null,"Code":null}}]}',
             '{"Entries":null}',
             '{"NetworkAcls":123}',
             '{"IpPermissions":[{"IpProtocol":"tcp","FromPort":443,"IpRanges":[{"CidrIp":"10.0.0.0/8"}]}]}',
@@ -809,9 +810,11 @@ class VerifierHardeningAndInvariantsTests(unittest.TestCase):
         self.assertLessEqual(rep["families"][0]["states"], 350)
 
     def test_p2_cisco_ipv6_proto_bom_and_empty_remark(self) -> None:
-        text = "\ufeffipv6 access-list V6_IN\n access-list 101 remark\n 10 deny ipv6 any any\n"
+        text = "\ufeffipv6 access-list V6_IN\n remark\n 10 deny ipv6 any any\n"
         rules = wallproof.parse_policy(text)
         self.assertEqual((len(rules), rules[0][2]), (1, 6))
+        num_rules = wallproof.parse_policy("access-list 101 remark\naccess-list 101 deny ip any any\n")
+        self.assertEqual((len(num_rules), num_rules[0][2]), (1, 4))
 
     def test_p2_rejects_integer_cidr_duplicate_nacl_and_icmp_port(self) -> None:
         int_cidr = (
@@ -888,6 +891,7 @@ class VerifierHardeningAndInvariantsTests(unittest.TestCase):
             ra = [(rid, al, 4, dims) for rid, al, dims in gen_mini_policy(rng, 8)]
             sp = [(rid, al, 4, dims) for rid, al, dims in gen_mini_policy(rng, 3)]
             res = wallproof.run_verify(ra, sp)
+            self.assertEqual(len(res["results"]), len(sp))
             raw_ra = [(rid, al, dims) for rid, al, _af, dims in ra]
             for item, (_srid, want, _saf, (spr, spt, ssrc, sdst)) in zip(res["results"], sp):
                 brute_viol = 0
