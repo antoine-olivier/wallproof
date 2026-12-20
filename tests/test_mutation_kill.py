@@ -105,11 +105,13 @@ def _replace_bool_op(old_op: type[ast.boolop], new_op: type[ast.boolop]) -> Call
     return _transform
 
 
-def _swap_ifexp_branches(fn: ast.FunctionDef) -> bool:
+def _swap_verify_metric_polarity(fn: ast.FunctionDef) -> bool:
     for node in ast.walk(fn):
-        if isinstance(node, ast.IfExp):
-            node.body, node.orelse = node.orelse, node.body
-            return True
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "metric_key" and isinstance(node.value, ast.IfExp):
+                    node.value.body, node.value.orelse = node.value.orelse, node.value.body
+                    return True
     return False
 
 
@@ -292,15 +294,6 @@ def _disable_nacl_icmp_check(fn: ast.FunctionDef) -> bool:
     return False
 
 
-def _disable_ipt_negation_check(fn: ast.FunctionDef) -> bool:
-    for node in ast.walk(fn):
-        if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
-            if any(isinstance(c, ast.Constant) and c.value == "!" for c in node.test.comparators):
-                node.test = ast.Constant(value=False)
-                return True
-    return False
-
-
 def _disable_ipt_missing_commit(fn: ast.FunctionDef) -> bool:
     for stmt in reversed(fn.body):
         if isinstance(stmt, ast.If) and any(isinstance(s, ast.Raise) for s in stmt.body):
@@ -347,7 +340,7 @@ class SelfMutationKillRateTests(unittest.TestCase):
             ("M08_fdd_diff_polarity", mod_fdd, "fdd.py", "diff_family", _replace_first_cmp(ast.Eq, ast.NotEq), _check_diff_equiv_verdict, [(mod_analysis, "diff_family")]),
             ("M09_fdd_shadow_coop", mod_fdd, "fdd.py", "shadow_family", _mutate_shadow_cooperative_threshold, _check_shadow_cooperative_2way, [(mod_analysis, "shadow_family")]),
             ("M10_active_fams_af0", mod_analysis, "analysis.py", "_active_families", _replace_first_cmp(ast.NotEq, ast.Eq), _check_active_families_af0, []),
-            ("M11_verify_polarity", mod_analysis, "analysis.py", "run_verify", _swap_ifexp_branches, _check_verify_metric_polarity, []),
+            ("M11_verify_polarity", mod_analysis, "analysis.py", "run_verify", _swap_verify_metric_polarity, _check_verify_metric_polarity, []),
             ("M12_verify_empty_spec", mod_analysis, "analysis.py", "run_verify", _disable_first_if_raising_value_error, _check_verify_empty_specs, []),
             ("M13_port_span_single", mod_parsers, "parsers.py", "port_span", _replace_first_cmp(ast.LtE, ast.Lt), _check_port_span_single, []),
             ("M14_cisco_wildcard", mod_parsers, "parsers.py", "parse_addr", _disable_cisco_wildcard_check, _check_cisco_non_contiguous_wildcard, []),

@@ -18,7 +18,7 @@ You only need Python 3.10 or newer. No package install, no network access, no co
 python -m unittest discover -s tests -v
 ```
 
-This single command runs **132 deterministic tests** in ~8 seconds, covering:
+This single command runs **136 deterministic tests** in ~8 seconds, covering:
 - **445 brute-forced mini-worlds** spanning over 1.15 million concrete packets against an independent non-circular oracle.
 - **20/20 in-memory AST self-mutants killed (100% kill rate)** across all six core modules, proving the suite catches real injected bugs.
 - **200 seeded random dual-stack policies** checked for algebraic laws and independent witness soundness, plus **1,000 mutated hostile inputs** fuzzed against the parsers.
@@ -147,9 +147,9 @@ Every claim below is backed by at least one named test in `tests/`. `test_readme
 | :--- | :--- |
 | Exhaustive brute-force differential oracle across 445 random worlds and >1.15M packets | `test_oracle_200_random_miniworlds_default_deny`, `test_oracle_60_random_miniworlds_shadow_exact_cover_sets`, `test_100_random_miniworlds_exact_diff_and_shadow` |
 | 20/20 surgical AST self-mutants killed in memory (100% kill rate) + 200 algebraic trials + 1,000 parser fuzz mutations | `test_20_surgical_ast_mutants_100_percent_killed`, `test_metamorphic_algebraic_laws_200_seeded_random_policies`, `test_verify_soundness_and_completeness_against_independent_linear_oracle`, `test_leaf_prune_popcount_at_most_one_invariant`, `test_adversarial_parser_fuzzing_1000_mutated_inputs_never_crash_unhandled` |
-| Linux `iptables-save` and `ip6tables-save` `*filter` chains, `:CHAIN` policies, `--egress` / `--chain`, multiport ranges, and cross-vendor equivalence with Cisco and AWS | `test_iptables_cross_vendor_equivalence_with_cisco_and_aws_sg`, `test_iptables_chain_policy_accept_vs_drop_and_output_egress_chain`, `test_iptables_multiport_port_ranges_reject_and_ip6tables`, `test_iptables_rejects_stateful_negation_nat_truncation_and_malformed` |
+| Linux `iptables-save` and `ip6tables-save` `*filter` chains, `:CHAIN` policies, `--egress` / `--chain`, multiport ranges, `ipv6-icmp`, family propagation, and cross-vendor equivalence with Cisco and AWS | `test_iptables_cross_vendor_equivalence_with_cisco_and_aws_sg`, `test_iptables_chain_policy_accept_vs_drop_and_output_egress_chain`, `test_iptables_multiport_port_ranges_reject_and_ip6tables`, `test_iptables_rejects_stateful_negation_nat_truncation_and_malformed`, `test_r7_p0_iptables_table_af_propagates_to_addressless_rules_and_shadow`, `test_r7_p0_iptables_unknown_chain_fails_closed`, `test_r7_p1_iptables_multiport_comment_reject_with_ipv6_icmp_and_non_filter_policies` |
 | All 33 contiguous Cisco wildcards, cross-vendor AWS↔Cisco equivalence, 4D IPv6 shadowing, invariants, and dual-stack transitivity | `test_cisco_all_33_contiguous_wildcards`, `test_cross_vendor_aws_sg_equals_cisco_ios_dual_stack`, `test_cross_vendor_aws_nacl_equals_compact_acl`, `test_shadow_cooperative_4d_ipv6_split`, `test_verify_bundled_invariants_pass_old_and_fail_new`, `test_p0_af0_diff_transitivity_and_congruence` |
-| Deterministic OASIS SARIF 2.1.0 output, XSS-escaped SVG, 128-box leak caps, stdlib-only and PEP 8 checks, and 1:1 README claims guard | `test_sarif_demo_diff_verify_and_shadow_conform_to_oasis_2_1_0`, `test_svg_escapes_html_and_xss_in_rule_ids`, `test_p1_128_tight_boxes_never_starve_leak_cidrs_or_svg`, `test_stdlib_only_across_entire_package`, `test_pep8_code_quality_docstrings_and_line_length`, `test_readme_claims_matrix_every_claim_maps_to_real_passing_test` |
+| Deterministic OASIS SARIF 2.1.0 output with RFC 3986 URIs, XSS-escaped SVG, 128-box leak caps, stdlib-only and PEP 8 checks, and 1:1 README claims guard | `test_sarif_demo_diff_verify_and_shadow_conform_to_oasis_2_1_0`, `test_r7_p1_sarif_demo_shadow_file_uri_encoding_and_type_guards`, `test_svg_escapes_html_and_xss_in_rule_ids`, `test_p1_128_tight_boxes_never_starve_leak_cidrs_or_svg`, `test_stdlib_only_across_entire_package`, `test_pep8_code_quality_docstrings_and_line_length`, `test_readme_claims_matrix_every_claim_maps_to_real_passing_test` |
 
 ---
 

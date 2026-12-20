@@ -150,6 +150,76 @@ class LinuxIptablesSaveParserTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     wallproof.parse_policy(raw)
 
+    def test_r7_p0_iptables_table_af_propagates_to_addressless_rules_and_shadow(self) -> None:
+        # Reproducer A: IPv4 iptables-save with address-less rule vs AWS SG must be EQUIVALENT
+        ipt_v4 = wallproof.parse_policy(
+            "*filter\n:INPUT DROP [0:0]\n"
+            "-A INPUT -s 10.0.0.0/8 -p tcp --dport 22 -j ACCEPT\n"
+            "-A INPUT -p tcp --dport 443 -j ACCEPT\n"
+            "COMMIT\n"
+        )
+        sg_v4 = wallproof.parse_policy(json.dumps({
+            "IpPermissions": [
+                {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "IpRanges": [{"CidrIp": "10.0.0.0/8"}]},
+                {"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]},
+            ]
+        }))
+        self.assertEqual(wallproof.run_diff(ipt_v4, sg_v4)["verdict"], "EQUIVALENT")
+
+        # Reproducer B: IPv6 ip6tables-save with address-less rule must not leak into IPv4
+        ipt_v6 = wallproof.parse_policy(
+            "*filter\n:INPUT DROP [0:0]\n"
+            "-A INPUT -s 2001:db8::/32 -p tcp --dport 22 -j ACCEPT\n"
+            "-A INPUT -p tcp --dport 443 -j ACCEPT\n"
+            "COMMIT\n"
+        )
+        compact_v6 = wallproof.parse_policy(
+            "allow tcp 2001:db8::/32 any6 22\n"
+            "allow tcp any6 any6 443\n"
+        )
+        self.assertEqual(wallproof.run_diff(ipt_v6, compact_v6)["verdict"], "EQUIVALENT")
+
+        # Reproducer C: IPv6 shadowed address-less rule must be detected as DEAD
+        shadow_v6 = wallproof.parse_policy(
+            "*filter\n:INPUT DROP [0:0]\n"
+            "-A INPUT -s ::/0 -d ::/0 -p tcp --dport 443 -j DROP\n"
+            "-A INPUT -p tcp --dport 443 -j ACCEPT\n"
+            "COMMIT\n"
+        )
+        dead = wallproof.run_shadow(shadow_v6)
+        self.assertEqual(len(dead), 1)
+        self.assertEqual(dead[0]["rule"], "IPT#4")
+
+    def test_r7_p0_iptables_unknown_chain_fails_closed(self) -> None:
+        raw = "*filter\n:INPUT DROP [0:0]\n-A INPUT -s 10.0.0.0/8 -p tcp --dport 443 -j ACCEPT\nCOMMIT\n"
+        with self.assertRaises(ValueError):
+            wallproof.parse_policy(raw, chain="INPTU")
+
+    def test_r7_p1_iptables_multiport_comment_reject_with_ipv6_icmp_and_non_filter_policies(self) -> None:
+        # Canonical ip6tables-save protocol 'ipv6-icmp' and inline COMMIT comment accepted
+        ok_v6 = wallproof.parse_policy(
+            "*filter\n:INPUT DROP [0:0]\n"
+            "-A INPUT -p ipv6-icmp -j ACCEPT\n"
+            "COMMIT # end filter table\n"
+        )
+        self.assertEqual(len(ok_v6), 2)
+        self.assertEqual(ok_v6[0][2], 6)
+
+        bad_cases = [
+            "*filter\n:INPUT DROP [0:0]\n-A INPUT -p tcp -m multiport -j ACCEPT\nCOMMIT\n",
+            "*filter\n:INPUT DROP [0:0]\n-A INPUT -p tcp -m multiport --dport 80 -j ACCEPT\nCOMMIT\n",
+            "*filter\n:INPUT DROP [0:0]\n-A INPUT -p tcp -m comment -j ACCEPT\nCOMMIT\n",
+            "*filter\n:INPUT DROP [0:0]\n-A INPUT -j REJECT --reject-with -p\nCOMMIT\n",
+            "*filter\n:INPUT DROP [0:0]\n-A INPUT -p -1 -j ACCEPT\nCOMMIT\n",
+            "*filter\n:INPUT DROP [0:0]\n-A INPUT -p any -j ACCEPT\nCOMMIT\n",
+            "*nat\n:PREROUTING BOGUS [0:0]\nCOMMIT\n*filter\n:INPUT DROP [0:0]\nCOMMIT\n",
+            "*nat\n:PREROUTING DROP [0:0]\nCOMMIT\n*filter\n:INPUT DROP [0:0]\nCOMMIT\n",
+        ]
+        for idx, raw in enumerate(bad_cases):
+            with self.subTest(case=idx):
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy(raw)
+
 
 class Sarif210OutputContractTests(unittest.TestCase):
     def test_sarif_demo_diff_verify_and_shadow_conform_to_oasis_2_1_0(self) -> None:
@@ -244,6 +314,44 @@ class Sarif210OutputContractTests(unittest.TestCase):
             # Invalid SARIF command raises ValueError
             with self.assertRaises(ValueError):
                 wallproof.build_sarif("invalid_cmd", "a.acl", {})
+
+    def test_r7_p1_sarif_demo_shadow_file_uri_encoding_and_type_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            demo_sarif = pathlib.Path(tmp) / "demo.sarif"
+            subprocess.run([sys.executable, CLI, "demo", "--sarif", str(demo_sarif)], capture_output=True)
+            doc = json.loads(demo_sarif.read_text(encoding="utf-8"))
+            by_id = {r["ruleId"]: r for r in doc["runs"][0]["results"]}
+            self.assertEqual(
+                by_id["WP001"]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+                "fixtures/demo_cisco_new.txt",
+            )
+            self.assertEqual(
+                by_id["WP004"]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+                "fixtures/demo_cisco_old.txt",
+            )
+
+        # RFC 3986 percent-encoding for relative paths with spaces/# and absolute file:/// URIs
+        rep = wallproof.run_diff(
+            wallproof.parse_policy("drop tcp 10.0.0.1/32 any 8443"),
+            wallproof.parse_policy("allow tcp 10.0.0.1/32 any 8443"),
+        )
+        rel_doc = wallproof.build_sarif("diff", "dir with spaces/new #1.acl", rep)
+        rel_uri = rel_doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+        self.assertEqual(rel_uri, "dir%20with%20spaces/new%20%231.acl")
+
+        abs_sample = pathlib.Path(REPO_ROOT) / "my folder" / "new #1.acl"
+        abs_doc = wallproof.build_sarif("diff", str(abs_sample), rep)
+        abs_uri = abs_doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+        self.assertTrue(abs_uri.startswith("file:///"))
+        self.assertIn("my%20folder/new%20%231.acl", abs_uri)
+
+        # Report type & empty target_file fail-closed guards
+        with self.assertRaises(ValueError):
+            wallproof.build_sarif("diff", "a.acl", [])  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            wallproof.build_sarif("shadow", "a.acl", {})  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            wallproof.build_sarif("diff", "", rep)
 
 
 if __name__ == "__main__":

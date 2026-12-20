@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import urllib.parse
 from typing import Any
 
 SARIF_SCHEMA = (
@@ -43,8 +44,13 @@ _RULES_CATALOG: list[dict[str, Any]] = [
 
 
 def _normalize_uri(path_str: str) -> str:
-    """Convert an OS file path into a clean forward-slash SARIF artifact URI."""
-    return pathlib.Path(path_str).as_posix()
+    """Convert an OS file path into a valid RFC 3986 percent-encoded SARIF URI reference."""
+    if not isinstance(path_str, str) or not path_str.strip():
+        raise ValueError(f"SARIF target URI path must be a non-empty string, got {path_str!r}")
+    path = pathlib.Path(path_str)
+    if path.is_absolute():
+        return path.as_uri()
+    return urllib.parse.quote(path.as_posix(), safe="/-._~")
 
 
 def _artifact_location(uri: str) -> list[dict[str, Any]]:
@@ -56,12 +62,19 @@ def build_sarif(
     target_file: str,
     report: dict[str, Any] | list[dict[str, Any]],
     shadows: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    shadow_file: str | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic OASIS SARIF 2.1.0 document from diff, verify, demo, or shadow output."""
     if cmd not in {"demo", "diff", "verify", "shadow"}:
         raise ValueError(f"unsupported SARIF command: {cmd!r}")
+    if cmd == "shadow" and not isinstance(report, list):
+        raise ValueError(f"SARIF shadow report must be a list, got {type(report).__name__}")
+    if cmd in {"demo", "diff", "verify"} and not isinstance(report, dict):
+        raise ValueError(f"SARIF {cmd} report must be a dict, got {type(report).__name__}")
+
     results: list[dict[str, Any]] = []
     locations = _artifact_location(target_file)
+    shadow_locations = _artifact_location(shadow_file) if shadow_file is not None else locations
 
     if cmd in {"diff", "demo"} and isinstance(report, dict):
         for fam in report["families"]:
@@ -141,7 +154,7 @@ def build_sarif(
                     f"shadowed by {item['shadowed_by']}"
                 )
             },
-            "locations": locations,
+            "locations": shadow_locations,
             "properties": {
                 "rule": item["rule"],
                 "action": item["action"],
@@ -176,8 +189,9 @@ def write_sarif(
     target_file: str,
     report: dict[str, Any] | list[dict[str, Any]],
     shadows: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    shadow_file: str | None = None,
 ) -> dict[str, Any]:
     """Serialize a deterministic OASIS SARIF 2.1.0 report to disk and return the dict."""
-    doc = build_sarif(cmd, target_file, report, shadows)
+    doc = build_sarif(cmd, target_file, report, shadows, shadow_file=shadow_file)
     pathlib.Path(path).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     return doc

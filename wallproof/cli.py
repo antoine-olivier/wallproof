@@ -96,9 +96,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "demo":
         files = [str(fixtures_dir / "demo_cisco_old.txt"), str(fixtures_dir / "demo_cisco_new.txt")]
         sarif_target = "fixtures/demo_cisco_new.txt"
+        sarif_shadow_target: str | None = "fixtures/demo_cisco_old.txt"
     else:
         files = args.files
         sarif_target = files[1] if args.cmd == "diff" else files[0]
+        sarif_shadow_target = None
 
     try:
         policies = [_load_policy_file(path, args.egress, args.chain) for path in files]
@@ -124,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.svg:
                 render_svg(report, args.svg, shadows)
             if args.sarif:
-                write_sarif(args.sarif, args.cmd, sarif_target, report, shadows)
+                write_sarif(args.sarif, args.cmd, sarif_target, report, shadows, shadow_file=sarif_shadow_target)
             payload = {
                 **report,
                 "shadowed": shadows,
