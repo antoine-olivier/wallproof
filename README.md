@@ -4,7 +4,7 @@
 
 ![wallproof 10-second offline demo](docs/demo.gif)
 
-`wallproof` is a 290-line, zero-dependency, offline Python standard-library firewall verifier for Code Olympics Winter Championship 2026 in the Sprint lane.
+`wallproof` is a 298-line, zero-dependency, offline Python standard-library firewall verifier for Code Olympics Winter Championship 2026 in the Sprint lane.
 
 It proves whether two firewall tables make the exact same allow or deny decision for every IPv4 and IPv6 packet. It also checks formal security invariants, finds cooperatively shadowed dead rules, and renders a deterministic 2D leak map.
 
@@ -85,7 +85,7 @@ Rule `#70` is completely unreachable. Neither `#50` nor `#60` covers `#70` alone
 
 ---
 
-## How 290 Lines Work Under the Hood
+## How 298 Lines Work Under the Hood
 
 Packet sampling can miss a single leaked `/32` or `/128` host. External solvers require heavy runtimes. Instead, `wallproof` evaluates an exact 4D memoized Firewall Decision Diagram over protocol, destination port, source address, and destination address:
 
@@ -97,14 +97,20 @@ Packet sampling can miss a single leaked `/32` or `/128` host. External solvers 
 
 ### Sprint Discipline Budget
 
-Verified automatically by `tests/test_sprint_budget.py`:
+Verified automatically by both `tests/test_sprint_budget.py` and the official Code Olympics `sprint_count.py`:
+
+```text
+   298  wallproof.py
+   298  TOTAL of 300: inside the limit
+        3 test file(s) not counted
+```
 
 | Metric | Measured | Sprint Limit |
 | :--- | :--- | :--- |
-| Source lines in `wallproof.py` | **290** | `<= 300`, target `<= 290` |
-| Weighted lines at 120 chars | **290**, max 120 chars | `<= 300` |
+| Source lines in `wallproof.py` | **298** | `<= 300` |
+| Weighted lines at 120 chars | **298**, max 120 chars | `<= 300` |
 | External dependencies | **0**, stdlib only | Stdlib only |
-| Semicolons, `eval`, or `exec` | **0** | Clean readable code |
+| Semicolons, `eval`, `exec`, or E731 lambdas | **0**, full docstrings | Clean idiomatic code |
 
 ---
 
