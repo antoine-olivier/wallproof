@@ -346,6 +346,15 @@ class AwsJsonAndCrossVendorTests(unittest.TestCase):
             sg = json.dumps({"IpPermissions": [{"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, key: val}]})
             with self.assertRaises(ValueError):
                 wallproof.parse_policy(sg)
+            sg_with_cidr = json.dumps({"IpPermissions": [{
+                "IpProtocol": "tcp",
+                "FromPort": 443,
+                "ToPort": 443,
+                "IpRanges": [{"CidrIp": "10.0.0.0/8"}],
+                key: val,
+            }]})
+            with self.assertRaises(ValueError):
+                wallproof.parse_policy(sg_with_cidr)
 
     def test_aws_sg_rejects_partial_minus_one_and_inverted_ports(self) -> None:
         for fp, tp in [(8, -1), (-1, 8), (443, 80), (-2, -2), (0, 65536)]:
@@ -806,7 +815,7 @@ class VerifierHardeningAndInvariantsTests(unittest.TestCase):
             ])
             svg = p.read_text("utf-8")
             self.assertIn("2001:db8:dead::42", svg)
-            self.assertIn("2^128 leaked", svg)
+            self.assertIn("v4: 0L/2^40T, v6: 2^128L/0T", svg)
             self.assertIn("(+1)", svg)
             ET.fromstring(svg)
 

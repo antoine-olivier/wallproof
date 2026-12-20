@@ -18,9 +18,9 @@ You only need Python 3.10 or newer. No package install, no network access, no co
 python -m unittest discover -s tests -v
 ```
 
-This single command runs **148 deterministic tests** in ~22 seconds, covering:
+This single command runs **154 deterministic tests** in ~20 seconds, covering:
 - **445 brute-forced mini-worlds** spanning over 1.15 million concrete packets against an independent non-circular oracle.
-- **24/24 in-memory AST self-mutants killed (100% kill rate)** across all 8 production modules using real test-suite methods, proving zero circularity.
+- **34/34 in-memory AST self-mutants killed (100% kill rate)** across all 8 production modules using real test-suite methods, proving zero circularity.
 - **200 seeded random dual-stack policies** verify algebraic laws and independent witness soundness. Another **1,500 mutated hostile inputs** fuzz all four parsers.
 - **Empty, malformed, ambiguous, and huge input contracts**, plus a meta-test proving every named claim in this README maps to an actual test.
 
@@ -51,10 +51,20 @@ Verdict: NOT_EQUIVALENT
 
 ### Three-Vendor Cross-Platform Equivalence
 
-Prove that a Linux `iptables-save` table matches a Cisco extended table, or that a cloud Security Group matches a dual-stack Cisco table:
+Prove that a Linux `iptables-save` table matches a Cisco extended table (IPv4):
 
 ```bash
 python wallproof.py diff fixtures/demo_iptables_equiv_cisco.rules fixtures/demo_cisco_old.txt
+```
+
+```text
+Verdict: EQUIVALENT
+  IPv4: leaked=0 tightened=0 states=12
+```
+
+Or prove that a dual-stack cloud Security Group matches a dual-stack Cisco table:
+
+```bash
 python wallproof.py diff fixtures/demo_aws_sg.json fixtures/demo_cisco_equiv_sg.txt
 ```
 
@@ -118,8 +128,8 @@ Every claim below is backed by at least one named test in `tests/`. `test_readme
 | Non-standard JSON `NaN`, `Infinity`, `-Infinity`, and 5,000-level deep nesting fail with `ValueError` | `test_aws_json_rejects_nan_infinity_and_deep_nesting`, `test_p1_malformed_aws_json_raises_value_error_not_crash` |
 | NUL bytes, invalid UTF-8 binary files, and non-ASCII Unicode digits rejected loudly | `test_parser_rejects_nul_bytes_invalid_utf8_and_non_ascii_digits` |
 | IPv6 interface scope IDs and mismatched IPv4 or IPv6 JSON CIDR fields rejected | `test_parser_rejects_ipv6_scope_ids_and_mismatched_aws_cidr_families` |
-| Missing `IpProtocol` in Security Groups, missing or `-1` TCP or UDP Security Group ports, empty Security Group ranges, bare or dotted cloud CIDRs, explicit ports on non-TCP or non-UDP rules, malformed inactive-direction NACL entries, and invalid ICMP families fail closed | `test_r5_p1_aws_sg_missing_protocol_and_all_traffic_with_ports_rejected`, `test_r5_p1_icmp_negative_type_and_explicit_full_range_ports_rejected`, `test_audit_p1_aws_dual_stack_32767_strict_cidr_non_l4_ports_and_icmp_family`, `test_r5_p1_direct_api_invalid_af_and_non_bool_egress_rejected`, `test_r5_p2_empty_svg_negative_zero_port_empty_cidr_and_xml_ctrl_chars` |
-| Non-positive `--max-states`, non-bool API defaults, `--default` on `shadow` or `demo`, `--chain` on non-iptables files, bad CLI args, missing files, and unwritable SVG or SARIF paths exit `2` | `test_cli_and_api_reject_non_positive_max_states_and_non_bool_defaults`, `test_cli_handles_unwritable_svg_path_and_module_entrypoint`, `test_p1_cli_missing_file_and_bad_syntax_exit_2`, `test_p2_cli_rejects_extra_positional_args_exit_2`, `test_r2_p2_cli_rejects_svg_on_shadow_and_verify`, `test_sarif_determinism_and_cli_error_guards`, `test_audit_p1_egress_dst_cidrs_svg_leak_priority_lf_and_cli_flags`, `test_t0_p1_iptables_missing_chain_policy_aws_proto_cidrs_non_l4_witness_and_demo_default` |
+| Missing `IpProtocol` in Security Groups, missing or `-1` TCP or UDP ports, empty ranges, bare or non-canonical cloud CIDRs, paginated `NextToken` exports, inverted `/hostmask` forms, leading-zero prefixes or protocols, non-L4 ports, malformed inactive entries, and invalid ICMP families fail closed | `test_r5_p1_aws_sg_missing_protocol_and_all_traffic_with_ports_rejected`, `test_r5_p1_icmp_negative_type_and_explicit_full_range_ports_rejected`, `test_audit_p1_aws_dual_stack_32767_strict_cidr_non_l4_ports_and_icmp_family`, `test_10_p0_inverted_ipv4_hostmasks_rejected_and_iptables_netmasks_accepted`, `test_10_p1_shadow_excludes_ipt_policy_leading_zeros_bare_deny_and_aws_strictness`, `test_r5_p1_direct_api_invalid_af_and_non_bool_egress_rejected`, `test_r5_p2_empty_svg_negative_zero_port_empty_cidr_and_xml_ctrl_chars` |
+| Non-positive `--max-states`, non-bool API defaults, `--default` on `shadow` or `demo`, `--chain` on non-iptables files, bad CLI args, missing files, invalid direct API spans, and unwritable SVG or SARIF paths exit `2` | `test_cli_and_api_reject_non_positive_max_states_and_non_bool_defaults`, `test_cli_handles_unwritable_svg_path_and_module_entrypoint`, `test_p1_cli_missing_file_and_bad_syntax_exit_2`, `test_p2_cli_rejects_extra_positional_args_exit_2`, `test_r2_p2_cli_rejects_svg_on_shadow_and_verify`, `test_sarif_determinism_and_cli_error_guards`, `test_audit_p1_egress_dst_cidrs_svg_leak_priority_lf_and_cli_flags`, `test_t0_p1_iptables_missing_chain_policy_aws_proto_cidrs_non_l4_witness_and_demo_default`, `test_10_p2_version_sarif_metadata_cisco_ports_cli_guards_and_direct_span_validation` |
 
 ### 3. Ambiguous Inputs
 
@@ -139,7 +149,7 @@ Every claim below is backed by at least one named test in `tests/`. `test_readme
 | 1,000-rule dual-stack diff plus shadowing catches a single `/128` IPv6 leak in `< 0.5 s` | `test_1000_rule_dual_stack_policy_exact_diff_and_shadow_under_half_second` |
 | 5,000 disjoint rules and 2,500 identical rules run `shadow` in $O(N \log N)$ under `< 0.5 s`; overlapping cross-products enforce `max_states`; `verify` checks dual-stack invariants cleanly | `test_audit_p1_shadow_o_n2_budget_guard_and_verify_family_isolation`, `test_t0_p1_shadow_disjoint_o_nlogn_and_overlapping_budget_enforced`, `test_t0_p0_verify_af0_congruence_and_default_allow_ipv6_leak` |
 | Exact arbitrary-precision integer arithmetic across all $2^{280}$ IPv6 tuples with zero float loss | `test_ipv6_full_2_280_volume_exact_precision_no_float_rounding` |
-| Adversarial 4D hyper-checkerboards hit `--max-states` cleanly and exit `3` (`INCONCLUSIVE`) | `test_adversarial_4d_hyper_checkerboard_triggers_budget_cleanly`, `test_cli_budget_exceeded_returns_exit_3_and_stderr` |
+| Adversarial 4D hyper-checkerboards and 10,000-rule `diff`/`collect` DoS inputs hit `--max-states` cleanly in `< 0.25 s` and exit `3` (`INCONCLUSIVE`) | `test_adversarial_4d_hyper_checkerboard_triggers_budget_cleanly`, `test_cli_budget_exceeded_returns_exit_3_and_stderr`, `test_10_p0_diff_family_dos_budget_enforced_and_linear_bigints` |
 | Leaf-heavy policies never evict cached internal FDD states or trigger spurious budget errors | `test_p1_leaf_heavy_policy_no_cache_eviction_or_spurious_budget` |
 
 ### 5. Non-Circular Oracles, Self-Mutation, Linux iptables, SARIF 2.1.0, and SVG Security
@@ -147,10 +157,10 @@ Every claim below is backed by at least one named test in `tests/`. `test_readme
 | Edge Case & Guaranteed Behavior | Named Test Coverage |
 | :--- | :--- |
 | Exhaustive brute-force differential oracle across 445 random worlds and >1.15M packets | `test_oracle_200_random_miniworlds_default_deny`, `test_oracle_60_random_miniworlds_shadow_exact_cover_sets`, `test_100_random_miniworlds_exact_diff_and_shadow` |
-| 24/24 surgical AST self-mutants killed across all 8 modules by real tests (100% kill rate) + 200 algebraic trials + 1,500 parser fuzz mutations | `test_24_surgical_ast_mutants_across_all_8_modules_killed_by_real_suite`, `test_metamorphic_algebraic_laws_200_seeded_random_policies`, `test_verify_soundness_and_completeness_against_independent_linear_oracle`, `test_leaf_prune_popcount_at_most_one_invariant`, `test_adversarial_parser_fuzzing_1000_mutated_inputs_never_crash_unhandled` |
-| Linux `iptables-save` and `ip6tables-save` `*filter` chains, `:CHAIN` policies, `-c` per-rule `[pkts:bytes]` counters, `--egress` and `--chain`, multiport ranges, `ipv6-icmp`, global family inference, and cross-vendor equivalence | `test_iptables_cross_vendor_equivalence_with_cisco_and_aws_sg`, `test_iptables_chain_policy_accept_vs_drop_and_output_egress_chain`, `test_iptables_multiport_port_ranges_reject_and_ip6tables`, `test_iptables_rejects_stateful_negation_nat_truncation_and_malformed`, `test_r7_p0_iptables_table_af_propagates_to_addressless_rules_and_shadow`, `test_r7_p0_iptables_unknown_chain_fails_closed`, `test_r7_p1_iptables_multiport_comment_reject_with_ipv6_icmp_and_non_filter_policies`, `test_audit_p1_iptables_counters_required_filter_block_and_global_af` |
-| Cisco block family propagation, sequence-number sorting, all 33 contiguous wildcards, cross-vendor AWS↔Cisco equivalence, 4D IPv6 shadowing, invariants, and dual-stack transitivity | `test_cisco_all_33_contiguous_wildcards`, `test_audit_p0_cisco_block_af_sequence_sorting_and_multi_acl_rejected`, `test_cross_vendor_aws_sg_equals_cisco_ios_dual_stack`, `test_cross_vendor_aws_nacl_equals_compact_acl`, `test_shadow_cooperative_4d_ipv6_split`, `test_verify_bundled_invariants_pass_old_and_fail_new`, `test_p0_af0_diff_transitivity_and_congruence` |
-| Deterministic OASIS SARIF 2.1.0 with RFC 3986 URIs, LF XSS-escaped SVG with egress destination CIDRs and leak priority, asymmetric `--default-old` and `--default-new`, stdlib-only and PEP 8 checks, and 1:1 README claims guard | `test_sarif_demo_diff_verify_and_shadow_conform_to_oasis_2_1_0`, `test_r7_p1_sarif_demo_shadow_file_uri_encoding_and_type_guards`, `test_svg_escapes_html_and_xss_in_rule_ids`, `test_p1_128_tight_boxes_never_starve_leak_cidrs_or_svg`, `test_audit_p1_egress_dst_cidrs_svg_leak_priority_lf_and_cli_flags`, `test_stdlib_only_across_entire_package`, `test_pep8_code_quality_docstrings_and_line_length`, `test_test_suite_hygiene_no_sys_path_hacks_or_multi_imports`, `test_readme_claims_matrix_every_claim_maps_to_real_passing_test` |
+| 34/34 surgical AST self-mutants killed across all 8 modules by real tests (100% kill rate) + 200 algebraic trials + 1,500 parser fuzz mutations | `test_34_surgical_ast_mutants_across_all_8_modules_killed_by_real_suite`, `test_metamorphic_algebraic_laws_200_seeded_random_policies`, `test_verify_soundness_and_completeness_against_independent_linear_oracle`, `test_leaf_prune_popcount_at_most_one_invariant`, `test_adversarial_parser_fuzzing_1500_mutated_inputs_never_crash_unhandled` |
+| Linux `iptables-save` and `ip6tables-save` `*filter` chains, mandatory `:CHAIN` policies, undeclared `-A` chain guards, contiguous netmasks, `-c` counters, `--egress` and `--chain`, multiport ranges, `ipv6-icmp`, global family inference, and cross-vendor equivalence | `test_iptables_cross_vendor_equivalence_with_cisco_and_aws_sg`, `test_iptables_chain_policy_accept_vs_drop_and_output_egress_chain`, `test_iptables_multiport_port_ranges_reject_and_ip6tables`, `test_iptables_rejects_stateful_negation_nat_truncation_and_malformed`, `test_r7_p0_iptables_table_af_propagates_to_addressless_rules_and_shadow`, `test_r7_p0_iptables_unknown_chain_fails_closed`, `test_r7_p1_iptables_multiport_comment_reject_with_ipv6_icmp_and_non_filter_policies`, `test_audit_p1_iptables_counters_required_filter_block_and_global_af`, `test_10_p0_iptables_undeclared_chain_custom_policy_and_dup_module_rejected` |
+| Cisco block family propagation, sequence sorting, extended symbolic ports and protocols, all 33 contiguous wildcards, cross-vendor AWS↔Cisco equivalence, 4D IPv6 shadowing, invariants, and dual-stack transitivity | `test_cisco_all_33_contiguous_wildcards`, `test_audit_p0_cisco_block_af_sequence_sorting_and_multi_acl_rejected`, `test_cross_vendor_aws_sg_equals_cisco_ios_dual_stack`, `test_cross_vendor_aws_nacl_equals_compact_acl`, `test_shadow_cooperative_4d_ipv6_split`, `test_verify_bundled_invariants_pass_old_and_fail_new`, `test_p0_af0_diff_transitivity_and_congruence`, `test_10_p2_version_sarif_metadata_cisco_ports_cli_guards_and_direct_span_validation` |
+| Deterministic OASIS SARIF 2.1.0 (`ruleIndex`, `region.startLine`, RFC 3986 URIs), explicit truncation indicators, LF XSS-escaped SVG with 8-row expansion and IPv6 middle ellipsis, `--version`, asymmetric `--default-old`/`--default-new`, stdlib-only and PEP 8 checks, and 1:1 README claims guard | `test_sarif_demo_diff_verify_and_shadow_conform_to_oasis_2_1_0`, `test_r7_p1_sarif_demo_shadow_file_uri_encoding_and_type_guards`, `test_svg_escapes_html_and_xss_in_rule_ids`, `test_p1_128_tight_boxes_never_starve_leak_cidrs_or_svg`, `test_audit_p1_egress_dst_cidrs_svg_leak_priority_lf_and_cli_flags`, `test_10_p1_truncation_flags_svg_8rows_ipv6_ellipsis_dual_volumes_and_empty_box_guard`, `test_stdlib_only_across_entire_package`, `test_pep8_code_quality_docstrings_and_line_length`, `test_test_suite_hygiene_no_sys_path_hacks_or_multi_imports`, `test_readme_claims_matrix_every_claim_maps_to_real_passing_test` |
 
 ---
 
@@ -160,8 +170,9 @@ Every claim below is backed by at least one named test in `tests/`. `test_readme
 
 ### Modeling Boundaries
 
-- **Stateful cloud return traffic**: AWS Security Groups are evaluated strictly as stateless directional filters (`IpPermissions` or `IpPermissionsEgress`). Connection tracking for return traffic is out of scope.
-- **Linux `iptables -j REJECT` error packets**: `-j REJECT` is modeled as `DENY` with the same blocked verdict as `DROP` — verified by `test_iptables_multiport_port_ranges_reject_and_ip6tables`.
+- **Stateful cloud return traffic**: AWS Security Groups are evaluated strictly as stateless directional filters (`IpPermissions` or `IpPermissionsEgress`). Dynamic references on the unselected direction never block auditing the active direction.
+- **Headerless dual-stack rules**: Rules without an IP family header or address match both IPv4 and IPv6. Add `ip access-list extended` or `any4` for IPv4-only scope.
+- **Linux `iptables -j REJECT` and chain policies**: `-j REJECT` is modeled as `DENY` with the same blocked verdict as `DROP`. Built-in `:CHAIN` policies are preserved for `diff` and `verify` and excluded from `shadow` dead-rule reports — verified by `test_iptables_multiport_port_ranges_reject_and_ip6tables`, `test_10_p1_shadow_excludes_ipt_policy_leading_zeros_bare_deny_and_aws_strictness`.
 - **Compact `.acl` vs Cisco syntax**: `allow` and `drop` accept bare hosts. Cisco `permit` and `deny` require `any`, `host`, `/prefix`, or an IPv4 wildcard — verified by `test_audit_p0_cisco_truncated_rule_and_wildcard_bypass_rejected`, `test_t0_p0_cisco_ipv6_wildcard_bare_ipv6_strict_ports_seq0_and_mixed_blocks_rejected`.
 
 ### Rejected Unsupported Constructs
@@ -196,13 +207,14 @@ Visual and network summaries cap independently at 128 leak boxes and 128 tighten
 1. **Exact 4D memoized decision diagram instead of sampling or external solvers** — Sampling misses single leaked `/32` or `/128` hosts, while external solvers require heavy native runtimes. Splitting each axis only at active rule endpoints compresses $2^{128}$ IPv6 addresses into $O(N)$ atomic spans with zero external dependencies.
 2. **Leaf-free bounded memoization** — Only internal states enter `@lru_cache(maxsize=None)`, bounded strictly by `--max-states`. At a leaf, `prune()` guarantees at most one active bit (`popcount <= 1`), so leaves evaluate in $O(1)$ without evicting internal states.
 3. **Fail-closed parsing over permissive coercion** — A security verifier must never guess intent on malformed policies. Duplicate keys, string booleans, float integers, empty `PortRange: {}`, non-ASCII digits, stateful modules, truncated rules, and files over 10 MB fail closed.
-4. **Exact invariant reduction and real-suite self-mutation gate** — `run_verify` reduces each invariant $Q$ on policy $P$ to `diff([Q] + P, P)` over only required families. An AST mutation suite injects 24 live bugs across all 8 modules and executes real tests to prove a 100% kill rate.
+4. **Exact invariant reduction and real-suite self-mutation gate** — `run_verify` reduces each invariant $Q$ on policy $P$ to `diff([Q] + P, P)` over required families. An AST mutation suite injects 34 live bugs across all 8 modules and runs real tests to prove a 100% kill rate.
 
 ---
 
 ## Commands and Exit Codes
 
 ```text
+python wallproof.py --version
 python wallproof.py demo [--json] [--svg OUT.svg] [--sarif OUT.sarif] [--max-states N]
 python wallproof.py diff OLD NEW [--default deny|allow] [--default-old deny|allow] [--default-new deny|allow] [--egress] [--chain CHAIN] [--json] [--svg OUT.svg] [--sarif OUT.sarif] [--max-states N]
 python wallproof.py verify POLICY SPECS [--default deny|allow] [--egress] [--chain CHAIN] [--json] [--sarif OUT.sarif] [--max-states N]
@@ -222,7 +234,7 @@ python wallproof.py shadow POLICY [--egress] [--chain CHAIN] [--json] [--sarif O
 
 AI coding assistants assisted with ideation, independent adversarial review, modular refactoring, and expanding the hostile and mutation test suites.
 
-The author directly reviewed every module in `wallproof/`. Brute-force oracles verify 445 random worlds, 200 algebraic trials, 1,500 parser fuzz mutations, and 24 live AST self-mutants across all 8 modules. The author can explain the 4D sweep-line engine, wildcard pruning, leaf-free caching, fail-closed parsers, invariant reduction, SARIF output, and vector renderer in full.
+The author directly reviewed every module in `wallproof/`. Brute-force oracles verify 445 random worlds, 200 algebraic trials, 1,500 parser fuzz mutations, and 34 live AST self-mutants across all 8 modules. The author can explain the 4D sweep-line engine, wildcard pruning, leaf-free caching, fail-closed parsers, invariant reduction, SARIF output, and vector renderer in full.
 
 ## License
 

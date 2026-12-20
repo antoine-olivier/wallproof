@@ -1,7 +1,7 @@
 """Deterministic in-memory AST self-mutation testing suite (100% real-suite kill-rate gate).
 
 Proves that wallproof's REAL test suite (zero private helper checks) is genuinely non-circular:
-24 surgical semantic bugs are injected across ALL 8 production modules in memory (zero files
+34 surgical semantic bugs are injected across ALL 8 production modules in memory (zero files
 touched on disk), and every single mutant must be KILLED by real `unittest.TestCase` methods
 dynamically loaded from the main test suite (0 surviving mutants allowed).
 """
@@ -100,16 +100,6 @@ def _replace_first_const(old_val: object, new_val: object) -> Callable[[ast.Func
     return _transform
 
 
-def _replace_first_binop(old_op: type[ast.operator], new_op: type[ast.operator]) -> Callable[[ast.FunctionDef], bool]:
-    def _transform(fn: ast.FunctionDef) -> bool:
-        for node in ast.walk(fn):
-            if isinstance(node, ast.BinOp) and isinstance(node.op, old_op):
-                node.op = new_op()
-                return True
-        return False
-    return _transform
-
-
 def _disable_first_if_raising_value_error(fn: ast.FunctionDef) -> bool:
     for node in ast.walk(fn):
         if isinstance(node, ast.If):
@@ -129,12 +119,101 @@ def _replace_bool_op(old_op: type[ast.boolop], new_op: type[ast.boolop]) -> Call
     return _transform
 
 
+def _drop_prune_shift_by_one(fn: ast.FunctionDef) -> bool:
+    """Off-by-one prune bug: change `(first_wild_bit << 1) - 1` to `first_wild_bit - 1`."""
+    class _DropShift(ast.NodeTransformer):
+        changed = False
+
+        def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+            if isinstance(node.op, ast.LShift) and isinstance(node.right, ast.Constant) and node.right.value == 1:
+                self.changed = True
+                return node.left
+            return self.generic_visit(node)
+
+    visitor = _DropShift()
+    visitor.visit(fn)
+    return visitor.changed
+
+
+def _mutate_sweep_start_lte(fn: ast.FunctionDef) -> bool:
+    mutated = False
+    for node in ast.walk(fn):
+        if (
+            isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Name)
+            and node.left.id == "start"
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], ast.LtE)
+        ):
+            node.ops[0] = ast.Lt()
+            mutated = True
+    return mutated
+
+
+def _invert_diff_family_dec_b(fn: ast.FunctionDef) -> bool:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "dec_b":
+            node.test = ast.UnaryOp(op=ast.Not(), operand=ast.Name(id="dec_b", ctx=ast.Load()))
+            return True
+    return False
+
+
+def _disable_collect_budget_tick(fn: ast.FunctionDef) -> bool:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.FunctionDef) and node.name == "collect":
+            for idx, stmt in enumerate(node.body):
+                if (
+                    isinstance(stmt, ast.Expr)
+                    and isinstance(stmt.value, ast.Call)
+                    and isinstance(stmt.value.func, ast.Name)
+                    and stmt.value.func.id == "tick"
+                ):
+                    node.body[idx] = ast.Pass()
+                    return True
+    return False
+
+
+def _disable_leak_truncated_flag(fn: ast.FunctionDef) -> bool:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "leak_truncated"
+                    and isinstance(node.value, ast.Constant)
+                    and node.value.value is True
+                ):
+                    node.value = ast.Constant(value=False)
+                    return True
+    return False
+
+
 def _mutate_active_families_miss_af0(fn: ast.FunctionDef) -> bool:
     for node in ast.walk(fn):
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.NotEq):
             node.ops[0] = ast.Eq()
             node.comparators[0] = ast.Constant(value=6)
             return True
+    return False
+
+
+def _break_run_diff_egress_axis(fn: ast.FunctionDef) -> bool:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "cidr_axis" and isinstance(node.value, ast.IfExp):
+                    node.value = ast.Constant(value=2)
+                    return True
+    return False
+
+
+def _disable_shadow_ipt_policy_skip(fn: ast.FunctionDef) -> bool:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.If) and any(isinstance(s, ast.Continue) for s in node.body):
+            for sub in ast.walk(node.test):
+                if isinstance(sub, ast.Constant) and sub.value == "IPT:":
+                    node.test = ast.Constant(value=False)
+                    return True
     return False
 
 
@@ -161,6 +240,14 @@ def _swap_verify_violation_polarity(fn: ast.FunctionDef) -> bool:
     return False
 
 
+def _disable_net_range_hostmask_guard(fn: ast.FunctionDef) -> bool:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.If) and isinstance(node.test, ast.BinOp) and isinstance(node.test.op, ast.BitAnd):
+            node.test = ast.Constant(value=False)
+            return True
+    return False
+
+
 def _disable_nacl_rule_range(fn: ast.FunctionDef) -> bool:
     for node in ast.walk(fn):
         if isinstance(node, ast.If) and isinstance(node.test, ast.UnaryOp) and isinstance(node.test.op, ast.Not):
@@ -183,6 +270,35 @@ def _disable_nacl_icmp_check(fn: ast.FunctionDef) -> bool:
     return mutated
 
 
+def _disable_sg_dynamic_ref_reject(fn: ast.FunctionDef) -> bool:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.If) and any(
+            isinstance(s, ast.Raise)
+            and isinstance(s.exc, ast.Call)
+            and s.exc.args
+            and "dynamic AWS SG" in ast.dump(s.exc.args[0])
+            for s in node.body
+        ):
+            node.test = ast.Constant(value=False)
+            return True
+    return False
+
+
+def _disable_cisco_seq_sort(fn: ast.FunctionDef) -> bool:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.If):
+            for idx, stmt in enumerate(node.body):
+                if (
+                    isinstance(stmt, ast.Expr)
+                    and isinstance(stmt.value, ast.Call)
+                    and isinstance(stmt.value.func, ast.Attribute)
+                    and stmt.value.func.attr == "sort"
+                ):
+                    node.body[idx] = ast.Pass()
+                    return True
+    return False
+
+
 def _disable_ipt_missing_commit(fn: ast.FunctionDef) -> bool:
     for stmt in reversed(fn.body):
         if isinstance(stmt, ast.If) and any(isinstance(s, ast.Raise) for s in stmt.body):
@@ -202,6 +318,29 @@ def _disable_ipt_unknown_chain(fn: ast.FunctionDef) -> bool:
             if any(isinstance(n, ast.Name) and n.id == "target_chain_seen" for n in ast.walk(stmt.test)):
                 stmt.test = ast.Constant(value=False)
                 return True
+    return False
+
+
+def _disable_ipt_undeclared_append_chain(fn: ast.FunctionDef) -> bool:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.If):
+            for stmt in node.body:
+                if isinstance(stmt, ast.Raise) and "undeclared chain" in ast.dump(stmt):
+                    node.test = ast.Constant(value=False)
+                    return True
+    return False
+
+
+def _disable_ipt_table_af_propagation(fn: ast.FunctionDef) -> bool:
+    for stmt in reversed(fn.body):
+        if (
+            isinstance(stmt, ast.If)
+            and isinstance(stmt.test, ast.Compare)
+            and isinstance(stmt.test.left, ast.Name)
+            and stmt.test.left.id == "table_af"
+        ):
+            stmt.test = ast.Constant(value=False)
+            return True
     return False
 
 
@@ -272,8 +411,8 @@ def _disable_cli_chain_requires_iptables(fn: ast.FunctionDef) -> bool:
 
 
 class SelfMutationKillRateTests(unittest.TestCase):
-    def test_24_surgical_ast_mutants_across_all_8_modules_killed_by_real_suite(self) -> None:
-        """Verify 24/24 injected semantic bugs across ALL 8 production modules are killed by real tests."""
+    def test_34_surgical_ast_mutants_across_all_8_modules_killed_by_real_suite(self) -> None:
+        """Verify 34/34 injected semantic bugs across ALL 8 production modules are killed by real tests."""
         mutants: list[
             tuple[
                 str,
@@ -299,94 +438,134 @@ class SelfMutationKillRateTests(unittest.TestCase):
              _replace_first_cmp(ast.Lt, ast.LtE),
              "tests.test_precision_hostile", "HugeInputAndScaleContractTests",
              "test_audit_p1_tick_exact_boundary_and_bounded_file_read"),
-            # fdd.py (4)
-            ("M04_fdd_prune_shift", mod_fdd, "fdd.py", "prune",
-             _replace_first_binop(ast.LShift, ast.RShift),
+            # fdd.py (7)
+            ("M04_fdd_prune_off_by_one", mod_fdd, "fdd.py", "prune",
+             _drop_prune_shift_by_one,
              "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
              "test_leaf_prune_popcount_at_most_one_invariant"),
             ("M05_fdd_sweep_start", mod_fdd, "fdd.py", "sweep_events",
-             _replace_first_cmp(ast.LtE, ast.Lt),
+             _mutate_sweep_start_lte,
              "tests.test_wallproof_hostile", "DualStackIPv6AndShadowingTests",
              "test_ipv6_full_space_boundaries"),
             ("M06_fdd_prep_wildcard", mod_fdd, "fdd.py", "prep_policy",
              _replace_bool_op(ast.And, ast.Or),
+             "tests.test_wallproof_hostile", "DualStackIPv6AndShadowingTests",
+             "test_ipv6_full_space_boundaries"),
+            ("M07_fdd_diff_polarity", mod_fdd, "fdd.py", "diff_family",
+             _invert_diff_family_dec_b,
              "tests.test_wallproof_hostile", "EquivalenceAlgebraAndInvariantsTests",
              "test_rule_reordering_overlapping_opposite_action_detected"),
-            ("M07_fdd_shadow_gap", mod_fdd, "fdd.py", "shadow_family",
+            ("M08_fdd_collect_budget", mod_fdd, "fdd.py", "diff_family",
+             _disable_collect_budget_tick,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_10_p0_diff_family_dos_budget_enforced_and_linear_bigints"),
+            ("M09_fdd_shadow_gap", mod_fdd, "fdd.py", "shadow_family",
              _disable_shadow_uncovered_abort,
              "tests.test_wallproof_hostile", "DualStackIPv6AndShadowingTests",
              "test_shadow_almost_covered_single_host_gap_not_dead"),
-            # analysis.py (3)
-            ("M08_analysis_af0", mod_analysis, "analysis.py", "_active_families",
+            ("M10_fdd_leak_truncated", mod_fdd, "fdd.py", "diff_family",
+             _disable_leak_truncated_flag,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_10_p1_truncation_flags_svg_8rows_ipv6_ellipsis_dual_volumes_and_empty_box_guard"),
+            # analysis.py (5)
+            ("M11_analysis_af0", mod_analysis, "analysis.py", "_active_families",
              _mutate_active_families_miss_af0,
              "tests.test_wallproof_hostile", "VerifierHardeningAndInvariantsTests",
              "test_p0_af0_diff_transitivity_and_congruence"),
-            ("M09_analysis_verify_pol", mod_analysis, "analysis.py", "run_verify",
+            ("M12_analysis_egress_axis", mod_analysis, "analysis.py", "run_diff",
+             _break_run_diff_egress_axis,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_audit_p1_egress_dst_cidrs_svg_leak_priority_lf_and_cli_flags"),
+            ("M13_analysis_ipt_policy", mod_analysis, "analysis.py", "run_shadow",
+             _disable_shadow_ipt_policy_skip,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_10_p1_shadow_excludes_ipt_policy_leading_zeros_bare_deny_and_aws_strictness"),
+            ("M14_analysis_verify_pol", mod_analysis, "analysis.py", "run_verify",
              _swap_verify_violation_polarity,
              "tests.test_wallproof_hostile", "VerifierHardeningAndInvariantsTests",
              "test_verify_bundled_invariants_pass_old_and_fail_new"),
-            ("M10_analysis_empty_spec", mod_analysis, "analysis.py", "run_verify",
+            ("M15_analysis_empty_spec", mod_analysis, "analysis.py", "run_verify",
              _disable_first_if_raising_value_error,
              "tests.test_precision_hostile", "EmptyInputContractTests",
              "test_empty_verify_specs_fails_loudly_to_prevent_vacuous_pass"),
-            # parsers.py (5)
-            ("M11_parsers_port_span", mod_parsers, "parsers.py", "port_span",
+            # parsers.py (8)
+            ("M16_parsers_hostmask", mod_parsers, "parsers.py", "net_range",
+             _disable_net_range_hostmask_guard,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_10_p0_inverted_ipv4_hostmasks_rejected_and_iptables_netmasks_accepted"),
+            ("M17_parsers_port_span", mod_parsers, "parsers.py", "port_span",
              _replace_first_cmp(ast.LtE, ast.Lt),
              "tests.test_wallproof_hostile", "CiscoIOSHostileParserTests",
              "test_cisco_port_boundaries_0_and_65535"),
-            ("M12_parsers_wildcard", mod_parsers, "parsers.py", "parse_addr",
+            ("M18_parsers_wildcard", mod_parsers, "parsers.py", "parse_addr",
              _disable_cisco_wildcard_check,
              "tests.test_wallproof_hostile", "CiscoIOSHostileParserTests",
              "test_cisco_rejects_non_contiguous_wildcards"),
-            ("M13_parsers_dup_json", mod_parsers, "parsers.py", "_reject_duplicate_json_keys",
+            ("M19_parsers_dup_json", mod_parsers, "parsers.py", "_reject_duplicate_json_keys",
              _disable_first_if_raising_value_error,
              "tests.test_precision_hostile", "AmbiguousInputContractTests",
              "test_aws_json_rejects_duplicate_keys_anti_smuggling"),
-            ("M14_parsers_nacl_icmp", mod_parsers, "parsers.py", "_parse_aws_nacl",
+            ("M20_parsers_nacl_icmp", mod_parsers, "parsers.py", "_parse_aws_nacl",
              _disable_nacl_icmp_check,
              "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
              "test_r5_p1_icmp_negative_type_and_explicit_full_range_ports_rejected"),
-            ("M15_parsers_nacl_range", mod_parsers, "parsers.py", "_parse_aws_nacl",
+            ("M21_parsers_nacl_range", mod_parsers, "parsers.py", "_parse_aws_nacl",
              _disable_nacl_rule_range,
              "tests.test_precision_hostile", "MalformedInputContractTests",
              "test_aws_nacl_rejects_out_of_range_rule_numbers"),
-            # iptables.py (3)
-            ("M16_ipt_multiport15", mod_iptables, "iptables.py", "_parse_multiport_dports",
+            ("M22_parsers_sg_dynref", mod_parsers, "parsers.py", "_parse_aws_sg",
+             _disable_sg_dynamic_ref_reject,
+             "tests.test_wallproof_hostile", "AwsJsonAndCrossVendorTests",
+             "test_aws_sg_rejects_dynamic_group_and_prefix_list"),
+            ("M23_parsers_cisco_sort", mod_parsers, "parsers.py", "_flush_cisco_block",
+             _disable_cisco_seq_sort,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_audit_p0_cisco_block_af_sequence_sorting_and_multi_acl_rejected"),
+            # iptables.py (5)
+            ("M24_ipt_multiport15", mod_iptables, "iptables.py", "_parse_multiport_dports",
              _replace_first_const(15, 20),
              "tests.test_iptables_and_sarif", "LinuxIptablesSaveParserTests",
              "test_iptables_rejects_stateful_negation_nat_truncation_and_malformed"),
-            ("M17_ipt_no_commit", mod_iptables, "iptables.py", "parse_iptables_save",
+            ("M25_ipt_no_commit", mod_iptables, "iptables.py", "parse_iptables_save",
              _disable_ipt_missing_commit,
              "tests.test_iptables_and_sarif", "LinuxIptablesSaveParserTests",
              "test_iptables_rejects_stateful_negation_nat_truncation_and_malformed"),
-            ("M18_ipt_unknown_chain", mod_iptables, "iptables.py", "parse_iptables_save",
+            ("M26_ipt_unknown_chain", mod_iptables, "iptables.py", "parse_iptables_save",
              _disable_ipt_unknown_chain,
              "tests.test_iptables_and_sarif", "LinuxIptablesSaveParserTests",
              "test_r7_p0_iptables_unknown_chain_fails_closed"),
+            ("M27_ipt_undeclared_chain", mod_iptables, "iptables.py", "parse_iptables_save",
+             _disable_ipt_undeclared_append_chain,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_10_p0_iptables_undeclared_chain_custom_policy_and_dup_module_rejected"),
+            ("M28_ipt_table_af_prop", mod_iptables, "iptables.py", "parse_iptables_save",
+             _disable_ipt_table_af_propagation,
+             "tests.test_iptables_and_sarif", "LinuxIptablesSaveParserTests",
+             "test_r7_p0_iptables_table_af_propagates_to_addressless_rules_and_shadow"),
             # sarif.py (2)
-            ("M19_sarif_leak_level", mod_sarif, "sarif.py", "build_sarif",
+            ("M29_sarif_leak_level", mod_sarif, "sarif.py", "build_sarif",
              _replace_first_const("error", "warning"),
              "tests.test_iptables_and_sarif", "Sarif210OutputContractTests",
              "test_r7_p1_sarif_demo_shadow_file_uri_encoding_and_type_guards"),
-            ("M20_sarif_empty_uri", mod_sarif, "sarif.py", "_normalize_uri",
+            ("M30_sarif_empty_uri", mod_sarif, "sarif.py", "_normalize_uri",
              _disable_first_if_raising_value_error,
              "tests.test_iptables_and_sarif", "Sarif210OutputContractTests",
              "test_r7_p1_sarif_demo_shadow_file_uri_encoding_and_type_guards"),
             # svg.py (2)
-            ("M21_svg_xss_escape", mod_svg, "svg.py", "_svg_text",
+            ("M31_svg_xss_escape", mod_svg, "svg.py", "_svg_text",
              _disable_svg_html_escape,
              "tests.test_wallproof_hostile", "SvgSecurityDeterminismAndCliTests",
              "test_svg_escapes_html_and_xss_in_rule_ids"),
-            ("M22_svg_egress_axis", mod_svg, "svg.py", "render_svg",
+            ("M32_svg_egress_axis", mod_svg, "svg.py", "render_svg",
              _break_svg_egress_axis,
              "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
              "test_audit_p1_egress_dst_cidrs_svg_leak_priority_lf_and_cli_flags"),
             # cli.py (2)
-            ("M23_cli_diff_exit", mod_cli, "cli.py", "main",
+            ("M33_cli_diff_exit", mod_cli, "cli.py", "main",
              _invert_cli_diff_exit_code,
              "tests.test_wallproof_hostile", "SvgSecurityDeterminismAndCliTests",
              "test_cli_diff_equivalent_exit_0_and_not_equivalent_exit_1"),
-            ("M24_cli_chain_guard", mod_cli, "cli.py", "main",
+            ("M34_cli_chain_guard", mod_cli, "cli.py", "main",
              _disable_cli_chain_requires_iptables,
              "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
              "test_audit_p1_egress_dst_cidrs_svg_leak_priority_lf_and_cli_flags"),

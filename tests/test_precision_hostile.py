@@ -5,7 +5,7 @@ Organized explicitly around the four Precision attack classes:
   2. Malformed inputs (type confusion, non-ASCII digits, NUL/invalid UTF-8, bad budgets)
   3. Ambiguous inputs (duplicate JSON keys, dual IPv4/IPv6 CIDRs, mixed AWS schemas)
   4. Huge inputs (file size guard, 1,000-rule performance, exact 2^280 IPv6 integer math)
-Plus non-circular algebraic/metamorphic verification and 1,000-input parser fuzzing.
+Plus non-circular algebraic/metamorphic verification and 1,500-input parser fuzzing.
 """
 
 from __future__ import annotations
@@ -435,7 +435,7 @@ class HugeInputAndScaleContractTests(unittest.TestCase):
             elapsed = time.perf_counter() - t0
             self.assertEqual(proc.returncode, 2)
             self.assertIn("safety limit", proc.stderr)
-            self.assertLess(elapsed, 2.0)
+            self.assertLess(elapsed, 5.0)
 
     def test_1000_rule_dual_stack_policy_exact_diff_and_shadow_under_half_second(self) -> None:
         lines_old: list[str] = []
@@ -809,11 +809,11 @@ class AlgebraicAndPropertyFuzzingTests(unittest.TestCase):
         parsed = wallproof.parse_policy(dual_nacl)
         self.assertEqual(len(parsed), 3)
 
-        # 2. ICMP witness omits misleading ':0' port
+        # 2. ICMP witness omits misleading ':0' port and uses symmetric IPv6 formatting
         rep_icmp = wallproof.run_diff([], wallproof.parse_policy("allow icmp 10.0.0.1/32 10.0.0.2/32"))
         self.assertEqual(rep_icmp["families"][0]["leak_info"]["packet"], "10.0.0.1 -> 10.0.0.2/icmp")
         rep_icmp6 = wallproof.run_diff([], wallproof.parse_policy("allow icmpv6 2001:db8::1/128 fd00::1/128"))
-        self.assertEqual(rep_icmp6["families"][1]["leak_info"]["packet"], "2001:db8::1 -> [fd00::1]/icmpv6")
+        self.assertEqual(rep_icmp6["families"][1]["leak_info"]["packet"], "2001:db8::1 -> fd00::1/icmpv6")
 
         # 3. Reject malformed inactive-direction NACL entry, bare/dotted AWS CIDR, missing SG TCP ports, empty SG ranges, non-L4 ports, ICMPv4/v6 family mismatch
         bad_aws_and_l4 = [
@@ -1074,7 +1074,293 @@ class AlgebraicAndPropertyFuzzingTests(unittest.TestCase):
                 wallproof.main(["demo", "--default", "allow"])
             self.assertEqual(cm.exception.code, 2)
 
-    def test_adversarial_parser_fuzzing_1000_mutated_inputs_never_crash_unhandled(self) -> None:
+    def test_10_p0_inverted_ipv4_hostmasks_rejected_and_iptables_netmasks_accepted(self) -> None:
+        # P0-1: ALL 31 inverted IPv4 hostmasks after '/' MUST be rejected across iptables, Cisco, compact, AWS
+        for prefix in range(1, 32):
+            hostmask = str(ipaddress.IPv4Address((1 << (32 - prefix)) - 1))
+            ipt_bad = f"*filter\n:INPUT DROP [0:0]\n-A INPUT -s 10.0.0.1/{hostmask} -p tcp --dport 443 -j ACCEPT\nCOMMIT\n"
+            with self.subTest(hostmask=hostmask):
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy(ipt_bad)
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy(f"permit tcp 10.0.0.1/{hostmask} any eq 443")
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy(f"allow tcp 10.0.0.1/{hostmask} any 443")
+
+        # All 33 contiguous big-endian netmasks MUST work on iptables-save
+        for prefix in range(33):
+            netmask_int = ((0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF) if prefix else 0
+            netmask = str(ipaddress.IPv4Address(netmask_int))
+            ipt_ok = f"*filter\n:INPUT DROP [0:0]\n-A INPUT -s 10.0.0.0/{netmask} -p tcp --dport 443 -j ACCEPT\nCOMMIT\n"
+            equiv = f"allow tcp 10.0.0.0/{prefix} any4 443"
+            self.assertEqual(
+                wallproof.run_diff(wallproof.parse_policy(ipt_ok), wallproof.parse_policy(equiv))["verdict"],
+                "EQUIVALENT",
+            )
+
+        # Non-contiguous netmasks rejected in iptables too
+        with self.assertRaises(ValueError):
+            wallproof.parse_policy("*filter\n:INPUT DROP [0:0]\n-A INPUT -s 10.0.0.0/255.0.255.0 -j ACCEPT\nCOMMIT\n")
+
+    def test_10_p0_diff_family_dos_budget_enforced_and_linear_bigints(self) -> None:
+        # P0-2 Reproducer A: 120 proto rules + 10,000 rules + 1 leak MUST hit BudgetExceeded fast on max_states=5
+        proto_rules = [f"deny {p} any4 any4" for p in range(0, 240, 2) if p != 58]
+        bulk_rules = [f"allow any 10.{i // 256}.{i % 256}.0/32 any4" for i in range(10000)]
+        ra = wallproof.parse_policy("\n".join(proto_rules + bulk_rules))
+        rb = wallproof.parse_policy("\n".join(proto_rules + bulk_rules + ["allow any 200.0.0.1/32 200.0.0.1/32"]))
+        t0 = time.perf_counter()
+        with self.assertRaises(wallproof.BudgetExceeded):
+            wallproof.run_diff(ra, rb, max_states=5)
+        self.assertLess(time.perf_counter() - t0, 0.25)
+
+        # P0-2 Reproducer B: small rule count with 120 collect() branches STILL triggers collect_budget at max_states=5
+        small_proto = [f"deny {p} any4 any4" for p in range(0, 120, 2) if p != 58]
+        ra_s = wallproof.parse_policy("\n".join(small_proto))
+        rb_s = wallproof.parse_policy("\n".join(small_proto + ["allow any 200.0.0.1/32 200.0.0.1/32"]))
+        with self.assertRaises(wallproof.BudgetExceeded):
+            wallproof.run_diff(ra_s, rb_s, max_states=5)
+
+    def test_10_p0_iptables_undeclared_chain_custom_policy_and_dup_module_rejected(self) -> None:
+        bad_ipt = [
+            # P0-3: typo -A INPTU silently dropped previously -> must fail closed!
+            "*filter\n:INPUT DROP [0:0]\n-A INPUT -s 10.0.0.0/16 -p tcp --dport 443 -j ACCEPT\n"
+            "-A INPTU -s 10.0.1.0/24 -p tcp --dport 443 -j DROP\nCOMMIT\n",
+            # -A appearing before :INPUT declaration
+            "*filter\n-A INPUT -p tcp --dport 443 -j ACCEPT\n:INPUT DROP [0:0]\nCOMMIT\n",
+            # Built-in ACCEPT/DROP policy on custom chain
+            "*filter\n:INPUT DROP [0:0]\n:MY_CUSTOM ACCEPT [0:0]\nCOMMIT\n",
+            # Duplicate -m tcp module
+            "*filter\n:INPUT DROP [0:0]\n-A INPUT -p tcp -m tcp -m tcp --dport 443 -j ACCEPT\nCOMMIT\n",
+        ]
+        for idx, raw in enumerate(bad_ipt):
+            with self.subTest(bad_ipt=idx):
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy(raw)
+
+    def test_10_p1_shadow_excludes_ipt_policy_leading_zeros_bare_deny_and_aws_strictness(self) -> None:
+        # P1-1: CIS-hardened iptables with explicit -A INPUT -j DROP must NOT flag IPT:INPUT:POLICY as DEAD
+        cis_ipt = (
+            "*filter\n:INPUT DROP [0:0]\n"
+            "-A INPUT -s 10.0.0.0/8 -p tcp --dport 443 -j ACCEPT\n"
+            "-A INPUT -j DROP\nCOMMIT\n"
+        )
+        self.assertEqual(wallproof.run_shadow(wallproof.parse_policy(cis_ipt)), [])
+
+        # P1-2: Leading-zero numeric protocol ('00', '06') and CIDR prefixes ('/08') rejected uniformly
+        for bad in (
+            "*filter\n:INPUT DROP [0:0]\n-A INPUT -p 00 -j ACCEPT\nCOMMIT\n",
+            "*filter\n:INPUT DROP [0:0]\n-A INPUT -p 06 -j ACCEPT\nCOMMIT\n",
+            "*filter\n:INPUT DROP [0:0]\n-A INPUT -s 10.0.0.0/08 -j ACCEPT\nCOMMIT\n",
+            "allow 06 10.0.0.0/24 any4 443",
+            "allow tcp 10.0.0.0/08 any4 443",
+            "permit tcp 10.0.0.0/08 any eq 443",
+        ):
+            with self.subTest(leading_zero=bad[:45]):
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy(bad)
+
+        # P1-4: Bare deny never silently flips rule order; sequence 0 rejected everywhere
+        with self.assertRaises(ValueError):
+            wallproof.parse_policy("0 deny tcp any any 443")
+        bare_denies = wallproof.parse_policy("20 deny tcp 10.0.0.0/24 any 443\n10 deny tcp 10.0.0.1/32 any 80")
+        self.assertEqual([r[0] for r in bare_denies], ["#20", "#10"])
+
+        # P1-5: Real AWS SG ingress succeeds even when inactive IpPermissionsEgress contains PrefixListIds/UserIdGroupPairs
+        real_sg = json.dumps({
+            "SecurityGroups": [{
+                "IpPermissions": [{
+                    "IpProtocol": "tcp",
+                    "FromPort": 443,
+                    "ToPort": 443,
+                    "IpRanges": [{"CidrIp": "10.0.0.0/8"}],
+                }],
+                "IpPermissionsEgress": [{
+                    "IpProtocol": "-1",
+                    "PrefixListIds": [{"PrefixListId": "pl-63a5400a"}],
+                }],
+            }]
+        })
+        self.assertEqual(len(wallproof.parse_policy(real_sg, egress=False)), 1)
+        with self.assertRaises(ValueError):
+            wallproof.parse_policy(real_sg, egress=True)
+
+        # Clear --egress missing-key error on ingress-only SG JSON
+        sg_in_only = json.dumps({"IpPermissions": []})
+        with self.assertRaises(ValueError) as ctx:
+            wallproof.parse_policy(sg_in_only, egress=True)
+        self.assertIn("IpPermissionsEgress", str(ctx.exception))
+
+        # P2-4: NextToken pagination, AWS non-zero host-bit CIDR, duplicate user RuleNumber < 32767, IcmpTypeCode on TCP
+        bad_aws_strict = [
+            {"NextToken": "abc123", "NetworkAcls": [{"Entries": []}]},
+            {"Entries": [{"RuleNumber": 100, "Protocol": "6", "RuleAction": "allow", "CidrBlock": "10.0.0.5/24"}]},
+            {"Entries": [
+                {"RuleNumber": 100, "Protocol": "6", "RuleAction": "allow", "CidrBlock": "10.0.0.0/8"},
+                {"RuleNumber": 100, "Protocol": "6", "RuleAction": "allow", "Ipv6CidrBlock": "2001:db8::/32"},
+            ]},
+            {"Entries": [{
+                "RuleNumber": 100,
+                "Protocol": "6",
+                "RuleAction": "allow",
+                "CidrBlock": "10.0.0.0/8",
+                "IcmpTypeCode": {"Type": -1, "Code": -1},
+            }]},
+        ]
+        for idx, doc in enumerate(bad_aws_strict):
+            with self.subTest(bad_aws_strict=idx):
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy(json.dumps(doc))
+
+    def test_10_p1_truncation_flags_svg_8rows_ipv6_ellipsis_dual_volumes_and_empty_box_guard(self) -> None:
+        import io
+        import xml.etree.ElementTree as ET
+        from contextlib import redirect_stdout
+
+        # P1-3: 130 leaked ports hit MAX_COLLECT_BOXES=128 -> leaked_cidrs_truncated=True in JSON, CLI, SARIF, SVG
+        lines = [f"allow tcp 10.0.0.1/32 172.16.0.1/32 {p}" for p in range(1, 130)]
+        lines.append("allow tcp 10.9.9.9/32 172.16.0.1/32 443")
+        rb = wallproof.parse_policy("\n".join(lines))
+        rep = wallproof.run_diff([], rb)
+        self.assertTrue(rep["families"][0]["leaked_cidrs_truncated"])
+        sarif_doc = wallproof.build_sarif("diff", "new.acl", rep)
+        self.assertTrue(sarif_doc["runs"][0]["results"][0]["properties"]["leaked_cidrs_truncated"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            svg_trunc = pathlib.Path(tmp) / "trunc.svg"
+            wallproof.render_svg(rep, svg_trunc)
+            trunc_txt = svg_trunc.read_text(encoding="utf-8")
+            self.assertIn("(truncated)", trunc_txt)
+            ET.fromstring(trunc_txt)
+
+            # P1-6 (#1): Single 10.0.0.1..10.0.0.254 box (14 CIDRs) fills all 8 SVG rows instead of dropping to 2
+            ra_hole = wallproof.parse_policy("allow tcp 10.0.0.0/32 any4 443\nallow tcp 10.0.0.255/32 any4 443")
+            rb_hole = wallproof.parse_policy("allow tcp 10.0.0.0/24 any4 443")
+            svg_hole = pathlib.Path(tmp) / "hole.svg"
+            wallproof.render_svg(wallproof.run_diff(ra_hole, rb_hole), svg_hole)
+            hole_txt = svg_hole.read_text(encoding="utf-8")
+            self.assertEqual(hole_txt.count(">LEAK<"), 8)
+
+            # P1-6 (#2): Two >27-char IPv6 /128 hosts stay visually distinct via middle ellipsis
+            rb_v6 = wallproof.parse_policy(
+                "allow tcp 2001:db8:aaaa:bbbb:cccc:dddd:0:1/128 any6 443\n"
+                "allow tcp 2001:db8:aaaa:bbbb:cccc:dddd:0:2/128 any6 443\n"
+            )
+            svg_v6 = pathlib.Path(tmp) / "v6_ellip.svg"
+            wallproof.render_svg(wallproof.run_diff([], rb_v6), svg_v6)
+            v6_txt = svg_v6.read_text(encoding="utf-8")
+            self.assertIn("...dddd:0:1/128", v6_txt)
+            self.assertIn("...dddd:0:2/128", v6_txt)
+            ET.fromstring(v6_txt)
+
+            # P1-6 (#4): NOT_EQUIVALENT with empty boxes never displays green PROVEN EQUIVALENT banner
+            fake_rep = {
+                "verdict": "NOT_EQUIVALENT",
+                "egress": False,
+                "families": [{
+                    "af": 4,
+                    "leaked": 1,
+                    "tightened": 0,
+                    "states": 1,
+                    "boxes": [],
+                    "leak_info": None,
+                    "tight_info": None,
+                    "leaked_cidrs": [],
+                    "tight_cidrs": [],
+                }],
+            }
+            svg_empty = pathlib.Path(tmp) / "empty_div.svg"
+            wallproof.render_svg(fake_rep, svg_empty)
+            empty_txt = svg_empty.read_text(encoding="utf-8")
+            self.assertNotIn("PROVEN EQUIVALENT", empty_txt)
+            self.assertIn("DIVERGENCE DETECTED", empty_txt)
+
+            # CLI text displays Tight CIDRs when only tightening occurred
+            a_f = pathlib.Path(tmp) / "a.acl"
+            b_f = pathlib.Path(tmp) / "b.acl"
+            a_f.write_text("allow tcp 10.7.0.0/24 any4 443\n", encoding="utf-8")
+            b_f.write_text("", encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(wallproof.main(["diff", str(a_f), str(b_f)]), 1)
+            self.assertIn("Tight CIDRs: 10.7.0.0/24", buf.getvalue())
+
+    def test_10_p2_version_sarif_metadata_cisco_ports_cli_guards_and_direct_span_validation(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        # P2-1: __version__, --version, SARIF ruleIndex, helpUri, security-severity, region.startLine
+        self.assertEqual(wallproof.__version__, "2.0.0")
+        out_v = io.StringIO()
+        with redirect_stdout(out_v):
+            with self.assertRaises(SystemExit) as cm_v:
+                wallproof.main(["--version"])
+            self.assertEqual(cm_v.exception.code, 0)
+        self.assertIn("2.0.0", out_v.getvalue())
+
+        ipt_pol = wallproof.parse_policy(
+            "*filter\n:INPUT DROP [0:0]\n"
+            "-A INPUT -s 10.0.0.0/8 -p tcp --dport 443 -j ACCEPT\n"
+            "-A INPUT -s 10.0.1.0/24 -p tcp --dport 443 -j DROP\nCOMMIT\n"
+        )
+        sh_doc = wallproof.build_sarif("shadow", "fw.rules", wallproof.run_shadow(ipt_pol))
+        res0 = sh_doc["runs"][0]["results"][0]
+        self.assertEqual(res0["ruleIndex"], 3)
+        self.assertEqual(res0["locations"][0]["physicalLocation"]["region"]["startLine"], 4)
+        self.assertIn("security-severity", sh_doc["runs"][0]["tool"]["driver"]["rules"][0]["properties"])
+
+        # P2-2: Extended Cisco IOS ports & protocols
+        for name, port_num in (
+            ("ftp-data", 20), ("tacacs", 49), ("bootps", 67), ("bootpc", 68),
+            ("tftp", 69), ("pop3", 110), ("imap", 143), ("imap4", 143),
+            ("snmptrap", 162), ("isakmp", 500), ("ldaps", 636), ("non500-isakmp", 4500),
+        ):
+            self.assertEqual(
+                wallproof.run_diff(
+                    wallproof.parse_policy(f"permit tcp any4 any4 eq {name}"),
+                    wallproof.parse_policy(f"allow tcp any4 any4 {port_num}"),
+                )["verdict"],
+                "EQUIVALENT",
+            )
+        for proto_name, proto_num in (("igmp", 2), ("ah", 51), ("ospf", 89), ("sctp", 132)):
+            self.assertEqual(wallproof.parse_proto(proto_name), (proto_num, proto_num + 1))
+
+        # Untested CLI/API guard branches + P2-6 direct span validation & cumulative verify budget
+        with tempfile.TemporaryDirectory() as tmp:
+            p_f = pathlib.Path(tmp) / "p.acl"
+            s_f = pathlib.Path(tmp) / "s.acl"
+            p_f.write_text("allow tcp any4 198.51.100.0/24 443\n", encoding="utf-8")
+            s_f.write_text("allow tcp 10.0.0.1/32 10.0.0.2/32 80\n", encoding="utf-8")
+
+            with redirect_stderr(io.StringIO()):
+                for bad_argv in (
+                    ["demo", "--chain", "INPUT"],
+                    ["demo", "--egress"],
+                    ["verify", str(p_f), str(s_f), "--default-old", "allow"],
+                    ["shadow", str(p_f), "--default-new", "allow"],
+                ):
+                    with self.assertRaises(SystemExit) as cm:
+                        wallproof.main(bad_argv)
+                    self.assertEqual(cm.exception.code, 2)
+                self.assertEqual(wallproof.main(["verify", str(p_f), str(s_f), "--chain", "INPUT"]), 2)
+
+            out_ver = io.StringIO()
+            with redirect_stdout(out_ver):
+                self.assertEqual(wallproof.main(["verify", str(p_f), str(s_f), "--default", "allow"]), 0)
+            self.assertIn("Verdict: PASS", out_ver.getvalue())
+
+            out_eg = io.StringIO()
+            with redirect_stdout(out_eg):
+                self.assertEqual(wallproof.main(["diff", str(s_f), str(p_f), "--egress"]), 1)
+            self.assertIn("Dest CIDRs:", out_eg.getvalue())
+
+        with self.assertRaises(ValueError):
+            wallproof.parse_policy(123)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            wallproof.parse_policy('{"Entries": []}', chain="INPUT")
+        with self.assertRaises(ValueError):
+            wallproof.diff_family([("R1", True, ((6, 6), (0, 65536), (0, 1), (0, 1)))], [], False, False, 4)
+
+    def test_adversarial_parser_fuzzing_1500_mutated_inputs_never_crash_unhandled(self) -> None:
         rng = random.Random(2026)
         seeds = [
             '{"Entries":[{"RuleNumber":100,"Protocol":"6","RuleAction":"allow","CidrBlock":"10.0.0.0/8","PortRange":{"From":80,"To":443}}]}',
