@@ -2,11 +2,11 @@
 
 **Prove two firewall tables match or show the exact leaked packet.**
 
-![aclproof 2D Firewall Equivalence Map](docs/demo_diff_map.svg)
+![aclproof 10-second offline demo](docs/demo.gif)
 
-`aclproof` is a 272-line, zero-dependency, offline Python standard-library firewall verifier for Code Olympics Winter Championship 2026 in the Sprint lane.
+`aclproof` is a 290-line, zero-dependency, offline Python standard-library firewall verifier for Code Olympics Winter Championship 2026 in the Sprint lane.
 
-It checks whether two firewall tables make the exact same allow or deny decision for every IPv4 and IPv6 packet. When they differ, it prints the exact leaked packet, collapsed source networks, dead shadowed rules, and a 2D leak map.
+It proves whether two firewall tables make the exact same allow or deny decision for every IPv4 and IPv6 packet. It also checks formal security invariants, finds cooperatively shadowed dead rules, and renders a deterministic 2D leak map.
 
 ---
 
@@ -29,7 +29,9 @@ Verdict: NOT_EQUIVALENT
   DEAD #70 (DENY) <- ['#50', '#60']
 ```
 
-Run the full 73-test verification suite in one command. It runs the Sprint budget check, 425 brute-forced random worlds over 1.15 million packets, and hostile parser checks in ~3.5 s:
+![aclproof 2D Firewall Equivalence Map](docs/demo_diff_map.svg)
+
+Run the full 91-test verification suite in one command. It executes the Sprint budget guard, 445 brute-forced random worlds over 1.15 million packets, and hostile parser checks in ~3.2 s:
 
 ```bash
 python -m unittest discover -s tests -v
@@ -38,6 +40,17 @@ python -m unittest discover -s tests -v
 ---
 
 ## More Offline Examples
+
+### Security Invariant Verification
+
+Verify formal must-deny and must-allow security invariants against any firewall table:
+
+```bash
+python aclproof.py verify fixtures/demo_cisco_old.txt fixtures/demo_invariants.txt
+python aclproof.py verify fixtures/demo_cisco_new.txt fixtures/demo_invariants.txt
+```
+
+The original table passes all invariants. The refactored table fails with exact counterexample packets for both the port 8443 leak and the broken SSH reachability.
 
 ### Cross-Vendor Equivalence Proof
 
@@ -72,14 +85,14 @@ Rule `#70` is completely unreachable. Neither `#50` nor `#60` covers `#70` alone
 
 ---
 
-## How 272 Lines Work Under the Hood
+## How 290 Lines Work Under the Hood
 
 Packet sampling can miss a single leaked `/32` or `/128` host. External solvers require heavy runtimes. Instead, `aclproof` evaluates an exact 4D memoized Firewall Decision Diagram over protocol, destination port, source address, and destination address:
 
 1. **Axis Sweep-Line** — `sweep_events` splits each dimension only at active rule endpoints. That turns $2^{128}$ IPv6 addresses into $O(N)$ atomic spans.
 2. **Wildcard Priority Pruning** — `prune` uses precomputed suffix masks to strip lower-priority rules behind an active wildcard via `mask & (((wm & -wm) << 1) - 1)`.
-3. **Memoized Exact Volume and Witness** — `solve` caches identical `(depth, mask_a, mask_b)` subproblems with `@lru_cache`. It returns exact leaked counts and a minimal witness using bracketed IPv6 host-port notation.
-4. **Cooperative Shadowing** — `shadow_family` restricts the same 4D engine to rule `r`'s box. It returns the exact set of earlier rules that jointly cover 100 % of `r`.
+3. **Leaf-Free Bounded Memo** — `solve_node` caches only internal FDD states via `@lru_cache`, bounded by `--max-states`. Leaves bypass the cache so they never evict internal states.
+4. **Cooperative Shadowing and Invariants** — `shadow_family` checks full 4D coverage across active families. `run_verify` proves security invariants by exact reduction to `diff([Q] + P, P)`.
 5. **Fail-Closed Budget Guard** — `--max-states` defaults to `100000`. On adversarial state-explosion policies, `aclproof` stops cleanly with exit code `3` instead of hanging or claiming equivalence.
 
 ### Sprint Discipline Budget
@@ -88,8 +101,8 @@ Verified automatically by `tests/test_sprint_budget.py`:
 
 | Metric | Measured | Sprint Limit |
 | :--- | :--- | :--- |
-| Source lines in `aclproof.py` | **272** | `<= 300`, target `<= 275` |
-| Weighted lines at 120 chars | **272**, max 119 chars | `<= 300` |
+| Source lines in `aclproof.py` | **290** | `<= 300`, target `<= 290` |
+| Weighted lines at 120 chars | **290**, max 120 chars | `<= 300` |
 | External dependencies | **0**, stdlib only | Stdlib only |
 | Semicolons, `eval`, or `exec` | **0** | Clean readable code |
 
@@ -100,14 +113,15 @@ Verified automatically by `tests/test_sprint_budget.py`:
 ```text
 python aclproof.py demo [--json] [--svg OUT.svg] [--max-states N]
 python aclproof.py diff OLD NEW [--default deny|allow] [--egress] [--json] [--svg OUT.svg] [--max-states N]
+python aclproof.py verify POLICY SPECS [--default deny|allow] [--egress] [--json] [--max-states N]
 python aclproof.py shadow POLICY [--egress] [--json] [--max-states N]
 ```
 
 | Exit Code | Meaning |
 | :--- | :--- |
-| `0` | Proven `EQUIVALENT` for `diff`, or `0` shadowed rules for `shadow` |
-| `1` | `NOT_EQUIVALENT` with exact witness, or dead rules found |
-| `2` | Invalid command usage or missing policy files |
+| `0` | Proven `EQUIVALENT`, `PASS` for `verify`, or `0` shadowed rules |
+| `1` | `NOT_EQUIVALENT`, `FAIL` with witness, or dead rules found |
+| `2` | Invalid command usage, missing file, or malformed policy syntax |
 | `3` | `INCONCLUSIVE` because `--max-states` was reached cleanly |
 
 ---
@@ -116,31 +130,31 @@ python aclproof.py shadow POLICY [--egress] [--json] [--max-states N]
 
 Every item below has automated test coverage in `tests/`:
 
-- **Cisco Extended Tables** — Named and numbered headers, remarks, `!` and `#` comments, trailing `log` or `log-input`, `host`, `any4`, `any6`, all 33 contiguous inverted wildcards with canonical host-bit masking, named ports, and `eq`, `gt`, `lt`, and `range`.
-- **Cloud Network Tables** — Wrapped `NetworkAcls` or bare `Entries` files, numeric `RuleNumber` sorting regardless of file order, strict ingress vs `--egress` isolation, IPv4 and IPv6 blocks, and wildcard `IcmpTypeCode` of `-1`.
-- **Cloud Security Groups** — Wrapped `SecurityGroups` or bare `IpPermissions` and `IpPermissionsEgress`, multiple address ranges, protocol `-1`, and cross-vendor equivalence proofs against Cisco and compact `.acl` tables.
-- **Dual-Stack Invariants** — Strict IPv4 and IPv6 isolation with exact $2^{128}$ and $2^{280}$ volumes. Tests also verify `diff(A, B)` symmetry, network aggregation, and equivalence after deleting dead rules.
-- **Security and Determinism** — Escaped vector markup parsed with `xml.etree.ElementTree`, 100-character label clipping, and byte-identical outputs across repeated runs.
+- **Cisco Extended Tables** — Named and numbered headers, remarks, `!` and `#` comments, trailing `log` or `log-input`, `host`, `any4`, `any6`, and bare host pairs. Also supports all 33 contiguous inverted wildcards with host-bit masking, `ipv6` protocol, named ports, and `eq`, `gt`, `lt`, and `range`.
+- **Cloud Network Tables** — Single-object `NetworkAcls` wrappers or bare `Entries` files, numeric `RuleNumber` sorting, strict ingress vs `--egress` isolation, IPv4 and IPv6 blocks, and wildcard `IcmpTypeCode` of `-1`.
+- **Cloud Security Groups** — Single-object `SecurityGroups` wrappers or bare `IpPermissions` and `IpPermissionsEgress`, multiple address ranges, protocol `-1`, and cross-vendor equivalence proofs against Cisco and compact `.acl` tables.
+- **Dual-Stack Invariants** — Strict IPv4 and IPv6 isolation with exact $2^{88}$ and $2^{280}$ volumes. Tests also verify transitivity across mixed-family rules, `diff(A, B)` symmetry, network aggregation, and equivalence after deleting dead rules.
+- **Security and Determinism** — Escaped vector markup parsed with `xml.etree.ElementTree`, leak-first dual-stack summaries, 100-character label clipping, and byte-identical outputs across repeated runs.
 
 ---
 
 ## Explicit Non-Goals
 
-`aclproof` models stateless 4-tuple filters only. It raises `ValueError` instead of producing an unsound proof on any of these constructs:
+`aclproof` models stateless 4-tuple filters only. It exits with code `2` and raises `ValueError` instead of producing an unsound proof on any of these constructs:
 
 - **Non-contiguous Cisco wildcards** — Masks such as `0.0.255.0`, `0.0.0.2`, or `128.0.0.0` are rejected.
 - **Stateful or option clauses** — `established`, `reflect`, `time-range`, `neq`, `dscp`, `tos`, `fragments`, source-port clauses, and Cisco standard tables without protocol or destination are rejected.
-- **Dynamic cloud references** — `UserIdGroupPairs` and `PrefixListIds` require live cloud state and are rejected.
-- **Specific type or code filters** — Non-wildcard `IcmpTypeCode` values and partial `-1` security-group port bounds are rejected.
-- **Mixed-family rules and multi-hop topologies** — Mixing IPv4 and IPv6 in one rule raises `ValueError`. Routing and address translation are out of scope. Visual boxes cap at 128 regions while exact counts and witnesses stay uncapped.
+- **Dynamic or multi-object cloud inputs** — `UserIdGroupPairs`, `PrefixListIds`, duplicate `RuleNumber` values, non-string network values, and multi-object wrappers are rejected.
+- **Specific type or code filters** — Non-wildcard `IcmpTypeCode` values, security-group ICMP port bounds, and L4 ports on ICMP rules are rejected.
+- **Mixed-family rules and region caps** — Mixing IPv4 and IPv6 in one rule raises `ValueError`. Routing and address translation are out of scope. Collected regions for network lists and vector cells cap independently at 128 leak and 128 tightened boxes, while exact packet counts and witnesses remain uncapped.
 
 ---
 
 ## AI Usage and Explainability
 
-AI coding assistants helped with ideation, adversarial edge-case review, and test suite expansion.
+AI coding assistants helped with ideation, independent adversarial review, and test suite expansion.
 
-The author directly reviewed every line of `aclproof.py` and verified it against a brute-force oracle across 425 random worlds. The author can explain the 4D sweep-line engine, bitmask wildcard pruning, memoized cover recursion, contiguous wildcard check, and vector map renderer in full.
+The author directly reviewed every line of `aclproof.py` and verified it against brute-force oracles across 445 random worlds. The author can explain the 4D sweep-line engine, bitmask wildcard pruning, leaf-free memoization, invariant reduction, contiguous wildcard check, and vector map renderer in full.
 
 ## License
 

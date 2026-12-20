@@ -6,14 +6,14 @@
 <rect x="668" y="14" width="168" height="30" rx="6" fill="#ef4444"/>
 <text x="752" y="34" fill="#0f172a" text-anchor="middle" font-weight="bold">NOT_EQUIVALENT</text>
 <text x="24" y="92" fill="#94a3b8" font-weight="bold">Source CIDR</text>
-<text x="387" y="92" fill="#94a3b8" text-anchor="middle" font-weight="bold">22/tcp</text>
-<text x="689" y="92" fill="#94a3b8" text-anchor="middle" font-weight="bold">8443/tcp</text>
-<text x="24" y="123" fill="#e2e8f0" >10.9.0.0/24</text>
-<rect x="240" y="104" width="294" height="28" rx="5" fill="#22c55e"/><text x="387" y="122" fill="#0f172a" text-anchor="middle" font-weight="bold">TIGHT</text>
+<text x="387" y="92" fill="#94a3b8" text-anchor="middle" font-weight="bold">8443/tcp</text>
+<text x="689" y="92" fill="#94a3b8" text-anchor="middle" font-weight="bold">22/tcp</text>
+<text x="24" y="123" fill="#e2e8f0" >10.4.12.4/30</text>
+<rect x="240" y="104" width="294" height="28" rx="5" fill="#ef4444"/><text x="387" y="122" fill="#0f172a" text-anchor="middle" font-weight="bold">LEAK</text>
 <rect x="542" y="104" width="294" height="28" rx="5" fill="#1e293b"/><text x="689" y="122" fill="#64748b" text-anchor="middle" font-weight="bold">OK</text>
-<text x="24" y="159" fill="#e2e8f0" >10.4.12.4/30</text>
+<text x="24" y="159" fill="#e2e8f0" >10.9.0.0/24</text>
 <rect x="240" y="140" width="294" height="28" rx="5" fill="#1e293b"/><text x="387" y="158" fill="#64748b" text-anchor="middle" font-weight="bold">OK</text>
-<rect x="542" y="140" width="294" height="28" rx="5" fill="#ef4444"/><text x="689" y="158" fill="#0f172a" text-anchor="middle" font-weight="bold">LEAK</text>
+<rect x="542" y="140" width="294" height="28" rx="5" fill="#22c55e"/><text x="689" y="158" fill="#0f172a" text-anchor="middle" font-weight="bold">TIGHT</text>
 <rect x="24" y="184" width="812" height="100" rx="8" fill="#1e293b"/>
 <rect x="24" y="184" width="5" height="100" rx="2" fill="#ef4444"/>
 <text x="42" y="210" fill="#f8fafc" >WITNESS : 10.4.12.4 -&gt; 172.16.0.9:8443/tcp (DENY #20 vs ALLOW #20)</text>
