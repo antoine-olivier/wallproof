@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from .models import (
     L4_PORT_SPANS,
     OptSpan,
@@ -42,6 +44,7 @@ _IPT_REJECT_V6: frozenset[str] = frozenset({
     "port-unreach",
 })
 _IPT_REJECT_TCP: frozenset[str] = frozenset({"tcp-reset"})
+_IPT_BANNER_RE = re.compile(r"^#\s*Generated\s+by\s+(iptables|ip6tables)-save\b", re.IGNORECASE)
 
 
 def _tokenize_iptables_line(raw: str, lineno: int) -> list[tuple[str, bool]]:
@@ -351,7 +354,12 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
 
     for lineno, raw in enumerate(split_strict_lines(cleaned), 1):
         stripped = raw.strip(" \t")
-        if not stripped or stripped.startswith("#"):
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            banner = _IPT_BANNER_RE.match(stripped)
+            if banner:
+                all_filter_families.add(6 if banner.group(1).lower() == "ip6tables" else 4)
             continue
 
         token_pairs = _tokenize_iptables_line(raw, lineno)
@@ -437,9 +445,15 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
             head = tokens[0]
 
         if head == "-A":
-            for tok_idx, is_q in enumerate(quoted):
-                if is_q and (tok_idx == 0 or tokens[tok_idx - 1] != "--comment" or quoted[tok_idx - 1]):
+            expect_comment_val = False
+            for tok, is_q in zip(tokens, quoted):
+                if expect_comment_val:
+                    expect_comment_val = False
+                    continue
+                if is_q:
                     raise ValueError(f"line {lineno}: quoted token only allowed as --comment value")
+                if tok == "--comment":
+                    expect_comment_val = True
             rule_chain, parsed_rules = _parse_append_rule(tokens, lineno)
             if rule_chain not in seen_policies_by_table.get("filter", set()):
                 raise ValueError(
@@ -463,7 +477,7 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
 
     if len(all_filter_families) > 1:
         raise ValueError("mixed IPv4 and IPv6 rules in single iptables-save file")
-    table_af = next(iter(all_filter_families), 0)
+    table_af = next(iter(all_filter_families), 4)
 
     if table_af != 0:
         rules = [(rid, allow, table_af, box) for rid, allow, _af, box in rules]

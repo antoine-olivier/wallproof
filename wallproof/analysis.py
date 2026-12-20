@@ -193,11 +193,15 @@ def run_shadow(rules: list[Rule], max_states: int = 100000) -> list[dict[str, An
         shadowed_by_af[af] = {entry["rule"]: entry for entry in fam_shadows}
 
     dead: list[dict[str, Any]] = []
-    last_idx = len(rules) - 1
+    last_idx_by_af: dict[int, int] = {}
+    for idx, (_rid, _allow, rule_af, _box) in enumerate(rules):
+        last_idx_by_af[rule_af] = idx
+    last_af0_idx = last_idx_by_af.get(0, -1)
     full_policy_box = ((0, 256), (0, 65536), None, None)
     builtin_ipt_policies = {"IPT:INPUT:POLICY", "IPT:FORWARD:POLICY", "IPT:OUTPUT:POLICY"}
     for idx, (rid, _allow, rule_af, rule_box) in enumerate(rules):
-        if idx == last_idx and rule_box == full_policy_box and rid in builtin_ipt_policies:
+        is_terminal_for_af = idx == last_idx_by_af.get(rule_af) and (rule_af == 0 or idx > last_af0_idx)
+        if is_terminal_for_af and rule_box == full_policy_box and rid in builtin_ipt_policies:
             # Built-in netfilter terminal chain policy is a mandatory fallback, never a deletable rule.
             continue
         key = f"{idx}\0{rid}"
