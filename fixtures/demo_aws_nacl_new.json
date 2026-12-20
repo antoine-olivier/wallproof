@@ -1,0 +1,63 @@
+{
+  "NetworkAcls": [
+    {
+      "NetworkAclId": "acl-0prodnew2026",
+      "Entries": [
+        {
+          "RuleNumber": 100,
+          "Protocol": "6",
+          "RuleAction": "deny",
+          "Egress": false,
+          "CidrBlock": "10.4.12.0/24",
+          "PortRange": { "From": 443, "To": 443 }
+        },
+        {
+          "RuleNumber": 200,
+          "Protocol": "6",
+          "RuleAction": "allow",
+          "Egress": false,
+          "CidrBlock": "10.4.0.0/16",
+          "PortRange": { "From": 443, "To": 443 }
+        },
+        {
+          "RuleNumber": 250,
+          "Protocol": "6",
+          "RuleAction": "allow",
+          "Egress": false,
+          "Ipv6CidrBlock": "2001:db8:dead::42/128",
+          "PortRange": { "From": 8443, "To": 8443 }
+        },
+        {
+          "RuleNumber": 300,
+          "Protocol": "6",
+          "RuleAction": "allow",
+          "Egress": false,
+          "Ipv6CidrBlock": "2001:db8:1::/48",
+          "PortRange": { "From": 443, "To": 443 }
+        },
+        {
+          "RuleNumber": 32767,
+          "Protocol": "-1",
+          "RuleAction": "deny",
+          "Egress": false,
+          "CidrBlock": "0.0.0.0/0"
+        },
+        {
+          "RuleNumber": 100,
+          "Protocol": "6",
+          "RuleAction": "allow",
+          "Egress": true,
+          "CidrBlock": "0.0.0.0/0",
+          "PortRange": { "From": 80, "To": 443 }
+        },
+        {
+          "RuleNumber": 32767,
+          "Protocol": "-1",
+          "RuleAction": "deny",
+          "Egress": true,
+          "CidrBlock": "0.0.0.0/0"
+        }
+      ]
+    }
+  ]
+}

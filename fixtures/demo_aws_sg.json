@@ -1,0 +1,23 @@
+{
+  "SecurityGroups": [
+    {
+      "GroupId": "sg-0edge2026",
+      "GroupName": "prod-edge-web",
+      "IpPermissions": [
+        {
+          "IpProtocol": "tcp",
+          "FromPort": 443,
+          "ToPort": 443,
+          "IpRanges": [{ "CidrIp": "10.4.0.0/16" }],
+          "Ipv6Ranges": [{ "CidrIpv6": "2001:db8:1::/48" }]
+        },
+        {
+          "IpProtocol": "tcp",
+          "FromPort": 22,
+          "ToPort": 22,
+          "IpRanges": [{ "CidrIp": "10.9.0.0/24" }]
+        }
+      ]
+    }
+  ]
+}

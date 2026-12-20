@@ -1,0 +1,7 @@
+! Cisco IOS Extended ACL — Production Edge (AFTER refactor: /30 leak on 8443 + SSH tightened)
+ip access-list extended EDGE_PROD_NEW
+ 10 permit tcp 10.4.0.0 0.0.255.255 host 172.16.0.9 eq https
+ 20 permit tcp 10.4.12.0 0.0.0.255 host 172.16.0.9 eq 8443
+ 30 permit udp 10.10.0.0 0.0.0.255 172.16.1.0 0.0.0.255 eq domain
+ 40 permit tcp 10.20.0.0 0.0.0.127 any eq https
+ 50 deny ip any any
