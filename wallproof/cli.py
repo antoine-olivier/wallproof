@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import sys
 from typing import Any
@@ -130,20 +131,28 @@ def _read_policy_text(path: str) -> str:
         raise ValueError(f"invalid UTF-8 in policy file {path}: {err}") from None
 
 
+def _same_file_or_path(path_a: str, path_b: str) -> bool:
+    """Return True if two paths resolve to the same canonical path or same OS file (incl. hardlinks)."""
+    if os.path.normcase(os.path.realpath(path_a)) == os.path.normcase(os.path.realpath(path_b)):
+        return True
+    try:
+        return os.path.samefile(path_a, path_b)
+    except OSError:
+        return False
+
+
 def _validate_output_paths(
     input_files: list[str],
     svg_path: str | None,
     sarif_path: str | None,
 ) -> None:
     """Reject CLI output paths that would overwrite an input policy file or collide with each other."""
-    input_resolved = {pathlib.Path(path).resolve() for path in input_files}
-    svg_resolved = pathlib.Path(svg_path).resolve() if svg_path is not None else None
-    sarif_resolved = pathlib.Path(sarif_path).resolve() if sarif_path is not None else None
-    if svg_resolved is not None and svg_resolved in input_resolved:
-        raise ValueError(f"--svg output path must not overwrite an input file: {svg_path}")
-    if sarif_resolved is not None and sarif_resolved in input_resolved:
-        raise ValueError(f"--sarif output path must not overwrite an input file: {sarif_path}")
-    if svg_resolved is not None and sarif_resolved is not None and svg_resolved == sarif_resolved:
+    for in_path in input_files:
+        if svg_path is not None and _same_file_or_path(svg_path, in_path):
+            raise ValueError(f"--svg output path must not overwrite an input file: {svg_path}")
+        if sarif_path is not None and _same_file_or_path(sarif_path, in_path):
+            raise ValueError(f"--sarif output path must not overwrite an input file: {sarif_path}")
+    if svg_path is not None and sarif_path is not None and _same_file_or_path(svg_path, sarif_path):
         raise ValueError(f"--svg and --sarif must write to distinct paths: {svg_path}")
 
 

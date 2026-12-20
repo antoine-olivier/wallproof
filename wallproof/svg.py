@@ -15,6 +15,7 @@ _CELL_STYLES: dict[str, tuple[str, str]] = {
     "leak": ("#ef4444", "LEAK"),
     "tight": ("#22c55e", "TIGHT"),
     "both": ("#f59e0b", "MIXED"),
+    "unknown": ("#334155", "?"),
 }
 
 
@@ -61,7 +62,7 @@ def _svg_text(x: int, y: int, body: str, fill: str = "#e2e8f0", extra: str = "")
 
 def _svg_cell(x: int, y: int, box_width: int, status: str | None) -> str:
     fill, label = _CELL_STYLES.get(status or "", ("#1e293b", "OK"))
-    text_fill = "#0f172a" if status else "#64748b"
+    text_fill = "#cbd5e1" if status == "unknown" else ("#0f172a" if status else "#64748b")
     return _svg_rect(x, y, box_width, 28, fill) + _svg_text(
         x + box_width // 2, y + 18, label, text_fill, _CENTER_BOLD
     )
@@ -96,10 +97,12 @@ def _fit_witness_packet(packet: str, limit: int = 100) -> str:
 
 def _fit_summary_line(prefix: str, cidrs: list[str], truncated: bool, limit: int = 100) -> str:
     """Build a summary line <= `limit` chars while preserving `(+N more)` and `(truncated)`."""
-    if not cidrs:
-        suffix = " (truncated)" if truncated else ""
-        return f"{prefix}none{suffix}"[:limit]
     trunc_tag = " (truncated)" if truncated else ""
+    if not cidrs:
+        body = f"{prefix}none"
+        if len(body) + len(trunc_tag) <= limit:
+            return body + trunc_tag
+        return body[: max(0, limit - len(trunc_tag))] + trunc_tag
     chosen: list[str] = []
     for idx, cidr in enumerate(cidrs[:4]):
         remaining = len(cidrs) - (idx + 1)
@@ -111,8 +114,12 @@ def _fit_summary_line(prefix: str, cidrs: list[str], truncated: bool, limit: int
             break
     if not chosen:
         more_tag = f" (+{len(cidrs) - 1} more)" if len(cidrs) > 1 else ""
-        avail = max(8, limit - len(prefix) - len(more_tag) - len(trunc_tag))
-        return f"{prefix}{_clip_middle(cidrs[0], avail)}{more_tag}{trunc_tag}"
+        avail = limit - len(prefix) - len(more_tag) - len(trunc_tag)
+        if avail >= 6:
+            return f"{prefix}{_clip_middle(cidrs[0], avail)}{more_tag}{trunc_tag}"
+        tail = f" (+{len(cidrs)} more){trunc_tag}"
+        keep = max(0, limit - len(tail))
+        return f"{prefix[:keep].rstrip()}{tail}"[:limit]
     remaining = len(cidrs) - len(chosen)
     more_tag = f" (+{remaining} more)" if remaining > 0 else ""
     return f"{prefix}{', '.join(chosen)}{more_tag}{trunc_tag}"
@@ -146,7 +153,7 @@ def render_svg(
             else:
                 tight_boxes_rec.append(rec)
                 row_target = tight_rows_all
-            for net in ip_cidrs(af, box[cidr_axis])[:8]:
+            for net in ip_cidrs(af, box[cidr_axis]):
                 row_target.append((af, int(net.network_address), int(net.broadcast_address) + 1, str(net)))
 
     all_box_recs = leak_boxes_rec + tight_boxes_rec
@@ -171,8 +178,15 @@ def render_svg(
     cols = [col[0] for col in cols_meta]
     grid_truncated = len(unique_rows) > 8 or len(unique_cols) > 6
 
+    truncated_afs = {
+        fam["af"]
+        for fam in families
+        if fam.get("leaked_cidrs_truncated") or fam.get("tight_cidrs_truncated")
+    }
+
     # Evaluate each (row CIDR, column Port/Proto) cell by exact 3D interval overlap across ALL
     # collected boxes so CIDR containment (/32 in /24) and >8-CIDR box spans never render false OK.
+    # When a family's boxes were capped at 128, uncovered cells render '?' rather than false OK.
     cell_map: dict[tuple[str, str], str] = {}
     for r_af, r_lo, r_hi, r_str in rows:
         for col_label, c_proto, c_port in cols_meta:
@@ -190,6 +204,8 @@ def render_svg(
                                 break
             if status is not None:
                 cell_map[(r_str, col_label)] = status
+            elif r_af in truncated_afs:
+                cell_map[(r_str, col_label)] = "unknown"
 
     col_width = 604 // max(1, len(cols))
     box_width = col_width - 8
@@ -263,9 +279,10 @@ def render_svg(
         else:
             footer_elements.append(_svg_text(42, y_cursor, _fit_witness_packet(witness["packet"], 100), "#f8fafc"))
             y_cursor += 22
-            footer_elements.append(
-                _svg_text(42, y_cursor, f"RULES   : {witness['old']} vs {witness['new']}", "#cbd5e1")
-            )
+            rules_line = f"RULES   : {witness['old']} vs {witness['new']}"
+            if len(rules_line) > 100:
+                rules_line = f"RULES   : {_clip_middle(witness['old'], 42)} vs {_clip_middle(witness['new'], 42)}"
+            footer_elements.append(_svg_text(42, y_cursor, rules_line, "#cbd5e1"))
             y_cursor += 26
     else:
         footer_elements.append(_svg_text(42, y_cursor, "WITNESS : None", "#f8fafc"))
@@ -285,9 +302,14 @@ def render_svg(
         shadow_line = f"{prefix}{covers}{extra_suffix}"
         footer_elements.append(_svg_text(42, y_cursor, shadow_line, "#fbbf24"))
 
-    subtitle = f"2D Matrix: {axis_label} x Port/Proto | LEAK = DENY->ALLOW | TIGHT = ALLOW->DENY"
-    if grid_truncated:
-        subtitle += f" | View {len(rows)}/{len(unique_rows)}x{len(cols)}/{len(unique_cols)}"
+    if grid_truncated or truncated_afs:
+        subtitle = f"{axis_label} x Port/Proto | LEAK=D->A | TIGHT=A->D"
+        if grid_truncated:
+            subtitle += f" | View {len(rows)}/{len(unique_rows)}x{len(cols)}/{len(unique_cols)}"
+        if truncated_afs:
+            subtitle += " | ?=Truncated (>128)"
+    else:
+        subtitle = f"2D Matrix: {axis_label} x Port/Proto | LEAK = DENY->ALLOW | TIGHT = ALLOW->DENY"
 
     card_height = (y_cursor - card_y) + 22
     svg_height = card_y + card_height + 22

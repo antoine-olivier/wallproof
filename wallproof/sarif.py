@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import pathlib
 import re
@@ -204,6 +205,17 @@ def build_sarif(
         kind = "contradictory" if item["contradictory"] else "redundant"
         level = "warning" if item["contradictory"] else "note"
         line_no = _extract_ipt_line(item["rule"])
+        props: dict[str, Any] = {
+            "rule": item["rule"],
+            "action": item["action"],
+            "cooperative": item["cooperative"],
+            "contradictory": item["contradictory"],
+            "shadowed_by": item["shadowed_by"],
+        }
+        if "rule_index" in item:
+            props["rule_index"] = item["rule_index"]
+        if "shadowed_by_indices" in item:
+            props["shadowed_by_indices"] = item["shadowed_by_indices"]
         results.append({
             "ruleId": "WP004",
             "ruleIndex": 3,
@@ -215,13 +227,7 @@ def build_sarif(
                 )
             },
             "locations": _artifact_location(shadow_uri, line_no) if line_no else shadow_locations,
-            "properties": {
-                "rule": item["rule"],
-                "action": item["action"],
-                "cooperative": item["cooperative"],
-                "contradictory": item["contradictory"],
-                "shadowed_by": item["shadowed_by"],
-            },
+            "properties": props,
         })
 
     return {
@@ -234,7 +240,7 @@ def build_sarif(
                         "name": TOOL_NAME,
                         "version": TOOL_VERSION,
                         "informationUri": TOOL_URI,
-                        "rules": _RULES_CATALOG,
+                        "rules": copy.deepcopy(_RULES_CATALOG),
                     }
                 },
                 "results": results,
