@@ -6,7 +6,7 @@
 
 `wallproof` is a zero-dependency, offline Python standard-library firewall verifier built for Code Olympics Winter Championship 2026 in the **Precision** lane.
 
-It proves whether two firewall tables make the exact same allow or deny decision across all $2^{88}$ IPv4 and $2^{280}$ IPv6 packet tuples. It also verifies formal security invariants, detects cooperatively shadowed dead rules, and renders a deterministic 2D leak map. Empty, malformed, ambiguous, and oversized inputs fail loudly with clear errors.
+It proves whether two firewall tables make the exact same allow or deny decision across all $2^{88}$ IPv4 and $2^{280}$ IPv6 packet tuples. It parses Cisco extended tables, cloud network tables, cloud security groups, and Linux `iptables-save` files. It also verifies security invariants, detects shadowed dead rules, emits SARIF 2.1.0 security reports, and renders a deterministic 2D leak map.
 
 ---
 
@@ -18,18 +18,18 @@ You only need Python 3.10 or newer. No package install, no network access, no co
 python -m unittest discover -s tests -v
 ```
 
-This single command runs **125 deterministic tests** in ~8 seconds, covering:
+This single command runs **132 deterministic tests** in ~8 seconds, covering:
 - **445 brute-forced mini-worlds** spanning over 1.15 million concrete packets against an independent non-circular oracle.
-- **200 seeded random dual-stack policies** checked for reflexivity, anti-symmetry, default-flip duality, shadow-deletion equivalence, and independent witness soundness.
-- **1,000 mutated hostile inputs** fuzzed against the parsers to verify zero unhandled crashes.
-- **Empty, malformed, ambiguous, and huge input contracts**, plus an automated meta-test proving every named claim in this README maps to an actual test.
+- **20/20 in-memory AST self-mutants killed (100% kill rate)** across all six core modules, proving the suite catches real injected bugs.
+- **200 seeded random dual-stack policies** checked for algebraic laws and independent witness soundness, plus **1,000 mutated hostile inputs** fuzzed against the parsers.
+- **Empty, malformed, ambiguous, and huge input contracts**, plus a meta-test proving every named claim in this README maps to an actual test.
 
 ---
 
 ## Try the Offline Demo in 1 Command
 
 ```bash
-python wallproof.py demo --svg demo_diff_map.svg
+python wallproof.py demo --svg demo_diff_map.svg --sarif wallproof.sarif
 ```
 
 Both `python wallproof.py ...` and `python -m wallproof ...` work offline in ~15 ms on the bundled Cisco edge refactor fixtures:
@@ -49,22 +49,12 @@ Verdict: NOT_EQUIVALENT
 
 ## More Offline Examples
 
-### Security Invariant Verification
+### Three-Vendor Cross-Platform Equivalence
 
-Verify formal must-deny and must-allow security invariants against any firewall table:
-
-```bash
-python wallproof.py verify fixtures/demo_cisco_old.txt fixtures/demo_invariants.txt
-python wallproof.py verify fixtures/demo_cisco_new.txt fixtures/demo_invariants.txt
-```
-
-The original table passes every invariant. The refactored table fails with concrete counterexample packets for both the port 8443 leak and the broken SSH reachability.
-
-### Cross-Vendor Equivalence Proof
-
-Prove that a cloud Security Group file matches an equivalent Cisco extended table across both IPv4 and IPv6:
+Prove that a Linux `iptables-save` table matches a Cisco extended table, or that a cloud Security Group matches a dual-stack Cisco table:
 
 ```bash
+python wallproof.py diff fixtures/demo_iptables_equiv_cisco.rules fixtures/demo_cisco_old.txt
 python wallproof.py diff fixtures/demo_aws_sg.json fixtures/demo_cisco_equiv_sg.txt
 ```
 
@@ -73,6 +63,17 @@ Verdict: EQUIVALENT
   IPv4: leaked=0 tightened=0 states=4
   IPv6: leaked=0 tightened=0 states=3
 ```
+
+### Security Invariant Verification and CI SARIF Output
+
+Verify formal must-deny and must-allow security invariants against any firewall table and emit a standard SARIF 2.1.0 report for GitHub Code Scanning:
+
+```bash
+python wallproof.py verify fixtures/demo_cisco_old.txt fixtures/demo_invariants.txt
+python wallproof.py verify fixtures/demo_cisco_new.txt fixtures/demo_invariants.txt --sarif verify.sarif
+```
+
+The original table passes every invariant. The refactored table fails with concrete counterexample packets for both the port 8443 leak and the broken SSH reachability.
 
 ### Cloud Network Table Ingress, Egress, and IPv6
 
@@ -118,7 +119,7 @@ Every claim below is backed by at least one named test in `tests/`. `test_readme
 | NUL bytes, invalid UTF-8 binary files, and non-ASCII Unicode digits rejected loudly | `test_parser_rejects_nul_bytes_invalid_utf8_and_non_ascii_digits` |
 | IPv6 interface scope IDs and mismatched IPv4 or IPv6 JSON CIDR fields rejected | `test_parser_rejects_ipv6_scope_ids_and_mismatched_aws_cidr_families` |
 | Missing `IpProtocol` in Security Groups, explicit ports on AWS `Protocol: "-1"`, invalid ICMP type or explicit ICMP port ranges, bad direct API `af` or `egress`, and empty `--svg ""` fail closed | `test_r5_p1_aws_sg_missing_protocol_and_all_traffic_with_ports_rejected`, `test_r5_p1_icmp_negative_type_and_explicit_full_range_ports_rejected`, `test_r5_p1_direct_api_invalid_af_and_non_bool_egress_rejected`, `test_r5_p2_empty_svg_negative_zero_port_empty_cidr_and_xml_ctrl_chars` |
-| Non-positive `--max-states`, non-bool API defaults, bad CLI args, missing files, and unwritable SVG paths exit `2` | `test_cli_and_api_reject_non_positive_max_states_and_non_bool_defaults`, `test_cli_handles_unwritable_svg_path_and_module_entrypoint`, `test_p1_cli_missing_file_and_bad_syntax_exit_2`, `test_p2_cli_rejects_extra_positional_args_exit_2`, `test_r2_p2_cli_rejects_svg_on_shadow_and_verify` |
+| Non-positive `--max-states`, non-bool API defaults, bad CLI args, missing files, and unwritable SVG or SARIF paths exit `2` | `test_cli_and_api_reject_non_positive_max_states_and_non_bool_defaults`, `test_cli_handles_unwritable_svg_path_and_module_entrypoint`, `test_p1_cli_missing_file_and_bad_syntax_exit_2`, `test_p2_cli_rejects_extra_positional_args_exit_2`, `test_r2_p2_cli_rejects_svg_on_shadow_and_verify`, `test_sarif_determinism_and_cli_error_guards` |
 
 ### 3. Ambiguous Inputs
 
@@ -140,15 +141,15 @@ Every claim below is backed by at least one named test in `tests/`. `test_readme
 | Adversarial 4D hyper-checkerboards hit `--max-states` cleanly and exit `3` (`INCONCLUSIVE`) | `test_adversarial_4d_hyper_checkerboard_triggers_budget_cleanly`, `test_cli_budget_exceeded_returns_exit_3_and_stderr` |
 | Leaf-heavy policies never evict cached internal FDD states or trigger spurious budget errors | `test_p1_leaf_heavy_policy_no_cache_eviction_or_spurious_budget` |
 
-### 5. Non-Circular Oracles, Algebraic Laws, Vendors, and SVG Security
+### 5. Non-Circular Oracles, Self-Mutation, Linux iptables, SARIF 2.1.0, and SVG Security
 
 | Edge Case & Guaranteed Behavior | Named Test Coverage |
 | :--- | :--- |
 | Exhaustive brute-force differential oracle across 445 random worlds and >1.15M packets | `test_oracle_200_random_miniworlds_default_deny`, `test_oracle_60_random_miniworlds_shadow_exact_cover_sets`, `test_100_random_miniworlds_exact_diff_and_shadow` |
-| Metamorphic algebraic laws across 200 seeded dual-stack policies with independent witness verification | `test_metamorphic_algebraic_laws_200_seeded_random_policies`, `test_verify_soundness_and_completeness_against_independent_linear_oracle`, `test_leaf_prune_popcount_at_most_one_invariant` |
-| 1,000-input adversarial parser fuzzer guarantees zero unhandled crashes | `test_adversarial_parser_fuzzing_1000_mutated_inputs_never_crash_unhandled` |
+| 20/20 surgical AST self-mutants killed in memory (100% kill rate) + 200 algebraic trials + 1,000 parser fuzz mutations | `test_20_surgical_ast_mutants_100_percent_killed`, `test_metamorphic_algebraic_laws_200_seeded_random_policies`, `test_verify_soundness_and_completeness_against_independent_linear_oracle`, `test_leaf_prune_popcount_at_most_one_invariant`, `test_adversarial_parser_fuzzing_1000_mutated_inputs_never_crash_unhandled` |
+| Linux `iptables-save` and `ip6tables-save` `*filter` chains, `:CHAIN` policies, `--egress` / `--chain`, multiport ranges, and cross-vendor equivalence with Cisco and AWS | `test_iptables_cross_vendor_equivalence_with_cisco_and_aws_sg`, `test_iptables_chain_policy_accept_vs_drop_and_output_egress_chain`, `test_iptables_multiport_port_ranges_reject_and_ip6tables`, `test_iptables_rejects_stateful_negation_nat_truncation_and_malformed` |
 | All 33 contiguous Cisco wildcards, cross-vendor AWS↔Cisco equivalence, 4D IPv6 shadowing, invariants, and dual-stack transitivity | `test_cisco_all_33_contiguous_wildcards`, `test_cross_vendor_aws_sg_equals_cisco_ios_dual_stack`, `test_cross_vendor_aws_nacl_equals_compact_acl`, `test_shadow_cooperative_4d_ipv6_split`, `test_verify_bundled_invariants_pass_old_and_fail_new`, `test_p0_af0_diff_transitivity_and_congruence` |
-| XSS-escaped SVG output, independent 128-box leak and tightened caps, stdlib-only and PEP 8 checks | `test_svg_escapes_html_and_xss_in_rule_ids`, `test_p1_128_tight_boxes_never_starve_leak_cidrs_or_svg`, `test_stdlib_only_across_entire_package`, `test_pep8_code_quality_docstrings_and_line_length`, `test_readme_claims_matrix_every_claim_maps_to_real_passing_test` |
+| Deterministic OASIS SARIF 2.1.0 output, XSS-escaped SVG, 128-box leak caps, stdlib-only and PEP 8 checks, and 1:1 README claims guard | `test_sarif_demo_diff_verify_and_shadow_conform_to_oasis_2_1_0`, `test_svg_escapes_html_and_xss_in_rule_ids`, `test_p1_128_tight_boxes_never_starve_leak_cidrs_or_svg`, `test_stdlib_only_across_entire_package`, `test_pep8_code_quality_docstrings_and_line_length`, `test_readme_claims_matrix_every_claim_maps_to_real_passing_test` |
 
 ---
 
@@ -157,9 +158,9 @@ Every claim below is backed by at least one named test in `tests/`. `test_readme
 `wallproof` models stateless 4-tuple filters only. Rather than returning an unsound proof, it exits with code `2` and raises `ValueError` on every unsupported construct below:
 
 - **Non-contiguous Cisco wildcards** such as `0.0.255.0` or `128.0.0.0` — verified by `test_cisco_rejects_non_contiguous_wildcards`.
-- **Stateful or option clauses** including `established`, `reflect`, `time-range`, `neq`, `dscp`, `tos`, `fragments`, source ports, and standard Cisco ACLs without protocol or destination — verified by `test_cisco_rejects_all_stateful_and_l3_options`, `test_cisco_rejects_source_port_clause`, `test_cisco_rejects_standard_acl_without_proto_dst`.
-- **Dynamic cloud references and duplicate NACL rule numbers** including `UserIdGroupPairs`, `PrefixListIds`, integer CIDRs, and duplicate `RuleNumber` entries — verified by `test_aws_sg_rejects_dynamic_group_and_prefix_list`, `test_p2_rejects_integer_cidr_duplicate_nacl_and_icmp_port`.
-- **Specific ICMP type or code filters** and L4 port clauses attached to ICMP rules — verified by `test_aws_nacl_icmp_wildcard_allowed_specific_rejected`, `test_p0_aws_sg_icmp_type_code_rejected`.
+- **Stateful or option clauses** including `established`, `reflect`, `time-range`, `neq`, `dscp`, `tos`, `fragments`, source ports, and standard Cisco ACLs — verified by `test_cisco_rejects_all_stateful_and_l3_options`, `test_cisco_rejects_source_port_clause`, `test_cisco_rejects_standard_acl_without_proto_dst`.
+- **Linux `iptables` non-stateless features** including active `*nat` or `*mangle` rules, `-m conntrack` or `-m state`, `!` negation, `-i` or `-o` interfaces, custom jump chains, `-I` inserts, and missing `COMMIT` — verified by `test_iptables_rejects_stateful_negation_nat_truncation_and_malformed`.
+- **Dynamic cloud references and specific ICMP type filters** including `UserIdGroupPairs`, `PrefixListIds`, integer CIDRs, duplicate `RuleNumber` values, and non-wildcard ICMP types — verified by `test_aws_sg_rejects_dynamic_group_and_prefix_list`, `test_p2_rejects_integer_cidr_duplicate_nacl_and_icmp_port`, `test_aws_nacl_icmp_wildcard_allowed_specific_rejected`, `test_p0_aws_sg_icmp_type_code_rejected`.
 - **Mixed IPv4 and IPv6 rules**, routing tables, network translation, and IPv6 scope IDs — verified by `test_rejects_mixed_ipv4_ipv6_single_rule` and `test_parser_rejects_ipv6_scope_ids_and_mismatched_aws_cidr_families`.
 
 Visual and network summaries cap independently at 128 leak boxes and 128 tightened boxes. Exact packet counts and witness proofs stay completely uncapped, verified by `test_p1_128_tight_boxes_never_starve_leak_cidrs_or_svg`.
@@ -172,29 +173,31 @@ Visual and network summaries cap independently at 128 leak boxes and 128 tighten
 
 | Module | Responsibility |
 | :--- | :--- |
-| `wallproof/models.py` | Strict type guards (`require_strict_int`, `require_strict_bool`), positive state-budget checks, and domain constants |
-| `wallproof/parsers.py` | Fail-closed parsers for Cisco IOS, AWS NACL, AWS Security Group JSON, and compact `.acl` rules |
+| `wallproof/models.py` | Strict type guards (`require_strict_int`, `require_strict_bool`, `validate_af`), positive state-budget checks, and constants |
+| `wallproof/parsers.py` | Fail-closed parsers for Cisco IOS, AWS NACL, AWS Security Group JSON, compact `.acl`, and auto-dispatch |
+| `wallproof/iptables.py` | Fail-closed Linux `iptables-save` and `ip6tables-save` `*filter` parser with chain policy and multiport support |
 | `wallproof/fdd.py` | Exact 4D sweep-line Firewall Decision Diagram engine with $O(1)$ bitmask suffix pruning and leaf-free memoization |
 | `wallproof/analysis.py` | Dual-stack `run_diff`, index-tagged `run_shadow`, and exact `run_verify` invariant reduction |
 | `wallproof/svg.py` | Deterministic, HTML-escaped 2D SVG Leak Map renderer |
+| `wallproof/sarif.py` | Deterministic OASIS SARIF 2.1.0 security report emitter for CI and GitHub Code Scanning |
 | `wallproof/cli.py` | CLI dispatcher (`demo`, `diff`, `shadow`, `verify`) with pre-read `stat()` file-size protection and explicit exit codes |
 
 ### Main Decisions Behind the Design
 
 1. **Exact 4D memoized decision diagram instead of sampling or external solvers** — Sampling misses single leaked `/32` or `/128` hosts, while external solvers require heavy native runtimes. Splitting each axis only at active rule endpoints compresses $2^{128}$ IPv6 addresses into $O(N)$ atomic spans with zero external dependencies.
 2. **Leaf-free bounded memoization** — Only internal states enter `@lru_cache(maxsize=None)`, bounded strictly by `--max-states`. At a leaf, `prune()` guarantees at most one active bit (`popcount <= 1`), so leaves evaluate in $O(1)$ without evicting internal states.
-3. **Fail-closed parser over permissive coercion** — A security verifier must never guess intent on malformed policies. Duplicate keys, string booleans, float integers, empty `PortRange: {}`, non-ASCII digits, and files over 10 megabytes fail closed instead of causing silent false verdicts.
-4. **Exact invariant reduction** — `run_verify` reduces every must-deny or must-allow invariant $Q$ on policy $P$ to `diff([Q] + P, P)`. This reuses the exact same oracle-verified engine without duplicating decision logic.
+3. **Fail-closed parsing over permissive coercion** — A security verifier must never guess intent on malformed policies. Duplicate keys, string booleans, float integers, empty `PortRange: {}`, non-ASCII digits, Linux stateful modules, and files over 10 megabytes fail closed instead of causing silent false verdicts.
+4. **Exact invariant reduction and self-mutation gate** — `run_verify` reduces every must-deny or must-allow invariant $Q$ on policy $P$ to `diff([Q] + P, P)`. An in-memory AST mutation test injects 20 semantic bugs into live modules to prove the suite kills 100% of mutants.
 
 ---
 
 ## Commands and Exit Codes
 
 ```text
-python wallproof.py demo [--json] [--svg OUT.svg] [--max-states N]
-python wallproof.py diff OLD NEW [--default deny|allow] [--egress] [--json] [--svg OUT.svg] [--max-states N]
-python wallproof.py verify POLICY SPECS [--default deny|allow] [--egress] [--json] [--max-states N]
-python wallproof.py shadow POLICY [--egress] [--json] [--max-states N]
+python wallproof.py demo [--json] [--svg OUT.svg] [--sarif OUT.sarif] [--max-states N]
+python wallproof.py diff OLD NEW [--default deny|allow] [--egress] [--chain CHAIN] [--json] [--svg OUT.svg] [--sarif OUT.sarif] [--max-states N]
+python wallproof.py verify POLICY SPECS [--default deny|allow] [--egress] [--chain CHAIN] [--json] [--sarif OUT.sarif] [--max-states N]
+python wallproof.py shadow POLICY [--egress] [--chain CHAIN] [--json] [--sarif OUT.sarif] [--max-states N]
 ```
 
 | Exit Code | Meaning |
@@ -208,9 +211,9 @@ python wallproof.py shadow POLICY [--egress] [--json] [--max-states N]
 
 ## AI Usage and Explainability
 
-AI coding assistants assisted with ideation, independent adversarial review, modular refactoring, and expanding the hostile test suite.
+AI coding assistants assisted with ideation, independent adversarial review, modular refactoring, and expanding the hostile and mutation test suites.
 
-The author directly reviewed every module in `wallproof/`. The engine is verified against non-circular brute-force oracles across 445 random worlds, 200 algebraic trials, and 1,000 parser fuzz mutations. The author can explain the 4D sweep-line engine, bitmask wildcard pruning, leaf-free memoization, fail-closed parser guards, invariant reduction, and vector renderer in full.
+The author directly reviewed every module in `wallproof/`. Brute-force oracles verify 445 random worlds, 200 algebraic trials, 1,000 parser fuzz mutations, and 20 live AST self-mutants. The author can explain the 4D sweep-line engine, wildcard pruning, leaf-free caching, fail-closed parsers, invariant reduction, SARIF output, and vector renderer in full.
 
 ## License
 
