@@ -1,0 +1,20 @@
+# Linux iptables-save equivalent of fixtures/demo_cisco_old.txt (Production Edge)
+*nat
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+COMMIT
+*filter
+:INPUT DROP [0:0]
+:FORWARD DROP [0:0]
+:OUTPUT ACCEPT [0:0]
+-A INPUT -s 10.4.0.0/16 -d 172.16.0.9/32 -p tcp -m tcp --dport 443 -m comment --comment "Web HTTPS" -j ACCEPT
+-A INPUT -s 10.4.12.4/30 -d 172.16.0.9/32 -p tcp --dport 8443 -j DROP
+-A INPUT -s 10.4.12.0/24 -d 172.16.0.9/32 -p tcp --dport 8443 -j ACCEPT
+-A INPUT -s 10.9.0.0/24 -d 172.16.0.9/32 -p tcp --dport 22 -j ACCEPT
+-A INPUT -s 10.10.0.0/24 -d 172.16.1.0/24 -p udp -m udp --dport 53 -j ACCEPT
+-A INPUT -s 10.20.0.0/25 -p tcp --dport 443 -j ACCEPT
+-A INPUT -s 10.20.0.128/25 -p tcp --dport 443 -j DROP
+-A INPUT -s 10.20.0.0/24 -p tcp --dport 443 -j DROP
+COMMIT

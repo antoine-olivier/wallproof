@@ -400,8 +400,8 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def parse_policy(text: str, egress: bool = False) -> list[Rule]:
-    """Auto-dispatch AWS JSON vs Cisco IOS / compact .acl policy text.
+def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> list[Rule]:
+    """Auto-dispatch AWS JSON, Linux iptables-save, or Cisco IOS / compact .acl policy text.
 
     Strips UTF-8 BOM, rejects null bytes, duplicate JSON keys, NaN/Infinity constants, and
     oversized inputs (>10 MB), and fails closed with ValueError on any unsupported clause.
@@ -409,6 +409,8 @@ def parse_policy(text: str, egress: bool = False) -> list[Rule]:
     if not isinstance(text, str):
         raise ValueError(f"expected policy text string, got {type(text).__name__}")
     eg = require_strict_bool(egress, "egress")
+    if chain is not None and (not isinstance(chain, str) or not chain.strip()):
+        raise ValueError(f"expected non-empty chain name, got {chain!r}")
     if len(text.encode("utf-8")) > MAX_INPUT_BYTES:
         raise ValueError(f"policy input exceeds {MAX_INPUT_BYTES} byte safety limit")
     if "\x00" in text:
@@ -425,6 +427,11 @@ def parse_policy(text: str, egress: bool = False) -> list[Rule]:
         except RecursionError:
             raise ValueError("malformed JSON: nesting depth exceeded") from None
         return parse_aws_json(data, egress=eg)
+
+    from .iptables import looks_like_iptables, parse_iptables_save
+
+    if looks_like_iptables(cleaned):
+        return parse_iptables_save(cleaned, egress=eg, chain=chain)
 
     rules: list[Rule] = []
     for lineno, raw in enumerate(cleaned.splitlines(), 1):

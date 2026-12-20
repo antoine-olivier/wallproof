@@ -1,0 +1,321 @@
+"""Fail-closed Linux iptables-save and ip6tables-save (*filter table) policy parser."""
+
+from __future__ import annotations
+
+import shlex
+from typing import Any
+
+from .models import OptSpan, Rule, Span, require_strict_bool
+from .parsers import make_rule, net_range, parse_proto, port_span
+
+_BUILTIN_CHAINS: frozenset[str] = frozenset({"INPUT", "OUTPUT", "FORWARD"})
+_L4_PORT_SPANS: frozenset[Span] = frozenset({(6, 7), (17, 18)})
+_IPT_START_TOKENS: frozenset[str] = frozenset({"-A", "-P", "-I", "-D", "-R", "-N", "-F", "-X"})
+
+
+def looks_like_iptables(cleaned_text: str) -> bool:
+    """Return True if non-empty, non-comment policy text uses iptables-save syntax."""
+    for raw in cleaned_text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        first = stripped.split(None, 1)[0]
+        if first.startswith(("*", ":")) or first in _IPT_START_TOKENS or first == "COMMIT":
+            return True
+        return False
+    return False
+
+
+def _parse_ipt_port_token(token: str) -> Span:
+    """Parse an iptables port or lo:hi range token into a half-open span."""
+    if not token:
+        raise ValueError("empty iptables port token")
+    if ":" in token:
+        parts = token.split(":")
+        if len(parts) != 2:
+            raise ValueError(f"invalid iptables port range: {token!r}")
+        lo_str, hi_str = parts
+        if lo_str == "" and hi_str == "":
+            raise ValueError("ambiguous empty iptables port range ':'")
+        lo_val = 0 if lo_str == "" else _strict_ascii_port(lo_str)
+        hi_val = 65535 if hi_str == "" else _strict_ascii_port(hi_str)
+        return port_span(lo_val, hi_val)
+    val = _strict_ascii_port(token)
+    return port_span(val, val)
+
+
+def _strict_ascii_port(token: str) -> int:
+    """Parse an ASCII base-10 non-negative integer port token."""
+    if not (token.isascii() and token.isdigit()):
+        raise ValueError(f"invalid iptables port value: {token!r}")
+    return int(token)
+
+
+def _parse_multiport_dports(spec: str) -> list[Span]:
+    """Parse comma-separated iptables multiport --dports (max 15 slots per netfilter)."""
+    if not spec or not spec.strip():
+        raise ValueError("empty --dports specification")
+    raw_items = spec.split(",")
+    spans: list[Span] = []
+    slots = 0
+    for item in raw_items:
+        if not item:
+            raise ValueError(f"empty entry in --dports: {spec!r}")
+        span = _parse_ipt_port_token(item)
+        slots += 2 if ":" in item else 1
+        if slots > 15:
+            raise ValueError(f"iptables multiport exceeds 15-slot limit: {spec!r}")
+        spans.append(span)
+    return spans
+
+
+def _validate_counter_bracket(token: str, lineno: int) -> None:
+    """Validate optional iptables-save [packets:bytes] counter bracket."""
+    if not (token.startswith("[") and token.endswith("]") and ":" in token):
+        raise ValueError(f"line {lineno}: invalid iptables counter bracket {token!r}")
+    pkts, nbytes = token[1:-1].split(":", 1)
+    if not (pkts.isascii() and pkts.isdigit() and nbytes.isascii() and nbytes.isdigit()):
+        raise ValueError(f"line {lineno}: invalid iptables counter values {token!r}")
+
+
+def _parse_append_rule(tokens: list[str], lineno: int, target_chain: str) -> list[Rule] | None:
+    """Parse a single -A <CHAIN> rule; returns None if rule belongs to another chain."""
+    if len(tokens) < 3:
+        raise ValueError(f"line {lineno}: truncated iptables -A rule")
+    chain_name = tokens[1]
+    if chain_name != target_chain:
+        return None
+
+    proto: Span = (0, 256)
+    proto_seen = False
+    proto_af = 0
+    src: OptSpan = None
+    saf = 0
+    src_seen = False
+    dst: OptSpan = None
+    daf = 0
+    dst_seen = False
+    dports: list[Span] | None = None
+    action: bool | None = None
+    is_reject = False
+    reject_with_seen = False
+    comment_seen = False
+    active_modules: set[str] = set()
+
+    idx = 2
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if tok == "!":
+            raise ValueError(f"line {lineno}: negated iptables match '!' is not supported")
+
+        if tok in {"-p", "--protocol"}:
+            if proto_seen or idx + 1 >= n:
+                raise ValueError(f"line {lineno}: invalid or duplicate {tok}")
+            raw_proto = tokens[idx + 1]
+            if raw_proto == "!":
+                raise ValueError(f"line {lineno}: negated protocol '!' is not supported")
+            low_p = raw_proto.lower()
+            if low_p == "ipv6":
+                raise ValueError(
+                    f"line {lineno}: ambiguous iptables protocol 'ipv6'; use 'all' or numeric '41'"
+                )
+            proto = (0, 256) if low_p == "0" else parse_proto(raw_proto)
+            if low_p == "icmpv6":
+                proto_af = 6
+            elif low_p == "icmp":
+                proto_af = 4
+            proto_seen = True
+            idx += 2
+        elif tok in {"-s", "--source", "--src"}:
+            if src_seen or idx + 1 >= n:
+                raise ValueError(f"line {lineno}: invalid or duplicate {tok}")
+            if "," in tokens[idx + 1]:
+                raise ValueError(f"line {lineno}: comma-separated source addresses are not supported")
+            src, saf = net_range(tokens[idx + 1])
+            src_seen = True
+            idx += 2
+        elif tok in {"-d", "--destination", "--dst"}:
+            if dst_seen or idx + 1 >= n:
+                raise ValueError(f"line {lineno}: invalid or duplicate {tok}")
+            if "," in tokens[idx + 1]:
+                raise ValueError(f"line {lineno}: comma-separated destination addresses are not supported")
+            dst, daf = net_range(tokens[idx + 1])
+            dst_seen = True
+            idx += 2
+        elif tok in {"-m", "--match"}:
+            if idx + 1 >= n:
+                raise ValueError(f"line {lineno}: missing module name after {tok}")
+            mod = tokens[idx + 1].lower()
+            if mod not in {"tcp", "udp", "multiport", "comment"}:
+                raise ValueError(f"line {lineno}: unsupported stateful/extended iptables module '{mod}'")
+            active_modules.add(mod)
+            idx += 2
+        elif tok == "--comment":
+            if "comment" not in active_modules or comment_seen or idx + 1 >= n:
+                raise ValueError(f"line {lineno}: --comment requires -m comment and a single value")
+            comment_seen = True
+            idx += 2
+        elif tok in {"--dport", "--destination-port"}:
+            if dports is not None or idx + 1 >= n:
+                raise ValueError(f"line {lineno}: invalid or duplicate {tok}")
+            dports = [_parse_ipt_port_token(tokens[idx + 1])]
+            idx += 2
+        elif tok in {"--dports", "--destination-ports"}:
+            if "multiport" not in active_modules or dports is not None or idx + 1 >= n:
+                raise ValueError(f"line {lineno}: invalid {tok} (requires -m multiport)")
+            dports = _parse_multiport_dports(tokens[idx + 1])
+            idx += 2
+        elif tok in {"-j", "--jump"}:
+            if action is not None or idx + 1 >= n:
+                raise ValueError(f"line {lineno}: invalid or duplicate {tok}")
+            target = tokens[idx + 1]
+            if target == "ACCEPT":
+                action = True
+            elif target == "DROP":
+                action = False
+            elif target == "REJECT":
+                action = False
+                is_reject = True
+            else:
+                raise ValueError(f"line {lineno}: unsupported iptables jump target '{target}'")
+            idx += 2
+        elif tok == "--reject-with":
+            if not is_reject or reject_with_seen or idx + 1 >= n:
+                raise ValueError(f"line {lineno}: --reject-with requires -j REJECT and a single reject type")
+            reject_with_seen = True
+            idx += 2
+        else:
+            raise ValueError(f"line {lineno}: unsupported iptables option '{tok}'")
+
+    if action is None:
+        raise ValueError(f"line {lineno}: iptables rule missing required -j ACCEPT|DROP|REJECT target")
+    if "tcp" in active_modules and proto != (6, 7):
+        raise ValueError(f"line {lineno}: -m tcp requires -p tcp")
+    if "udp" in active_modules and proto != (17, 18):
+        raise ValueError(f"line {lineno}: -m udp requires -p udp")
+    if dports is not None and proto not in _L4_PORT_SPANS:
+        raise ValueError(f"line {lineno}: destination port match requires -p tcp or -p udp")
+
+    port_list = dports if dports is not None else [(0, 65536)]
+    out: list[Rule] = []
+    for sub_idx, port in enumerate(port_list, 1):
+        rid = f"IPT#{lineno}" if len(port_list) == 1 else f"IPT#{lineno}.{sub_idx}"
+        out.append(make_rule(rid, action, proto, port, src, saf, dst, daf, proto_af))
+    return out
+
+
+def parse_iptables_save(text: str, egress: bool = False, chain: str | None = None) -> list[Rule]:
+    """Parse Linux iptables-save or ip6tables-save (*filter table) into normalized rules.
+
+    Models the selected chain (default INPUT, or OUTPUT when egress=True) faithfully, including
+    its built-in :CHAIN ACCEPT|DROP policy as a terminal catch-all rule. Fails closed on NAT or
+    mangle rules, stateful modules (-m conntrack/-m state), negation (!), interface filters,
+    source ports, custom jump targets, and mixed IPv4/IPv6 rules in a single file.
+    """
+    eg = require_strict_bool(egress, "egress")
+    if chain is not None:
+        if not isinstance(chain, str) or not chain.strip():
+            raise ValueError(f"expected non-empty chain name, got {chain!r}")
+        target_chain = chain.strip()
+    else:
+        target_chain = "OUTPUT" if eg else "INPUT"
+
+    current_table: str | None = None
+    seen_tables: set[str] = set()
+    has_table_headers = False
+    target_policy: bool | None = None
+    seen_policies: set[str] = set()
+    rules: list[Rule] = []
+
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if stripped.startswith("*"):
+            if current_table is not None:
+                raise ValueError(f"line {lineno}: table '*{current_table}' missing COMMIT before {stripped}")
+            table_name = stripped[1:].strip()
+            if not table_name or not table_name.isascii() or not table_name.isalpha():
+                raise ValueError(f"line {lineno}: invalid iptables table header {stripped!r}")
+            if table_name in seen_tables:
+                raise ValueError(f"line {lineno}: duplicate iptables table '*{table_name}'")
+            seen_tables.add(table_name)
+            current_table = table_name
+            has_table_headers = True
+            continue
+
+        if stripped == "COMMIT":
+            if current_table is None:
+                raise ValueError(f"line {lineno}: COMMIT outside any iptables table block")
+            current_table = None
+            continue
+
+        try:
+            tokens = shlex.split(raw, comments=True, posix=True)
+        except ValueError as err:
+            raise ValueError(f"line {lineno}: malformed iptables quoting: {err}") from None
+        if not tokens:
+            continue
+
+        if has_table_headers and current_table is None:
+            raise ValueError(f"line {lineno}: iptables statement outside table block")
+
+        effective_table = current_table or "filter"
+        head = tokens[0]
+
+        if head.startswith(":"):
+            chain_name = head[1:]
+            if not chain_name or len(tokens) < 2 or len(tokens) > 3:
+                raise ValueError(f"line {lineno}: malformed iptables chain declaration")
+            pol = tokens[1]
+            if len(tokens) == 3:
+                _validate_counter_bracket(tokens[2], lineno)
+            if effective_table == "filter":
+                if chain_name in seen_policies:
+                    raise ValueError(f"line {lineno}: duplicate chain policy declaration ':{chain_name}'")
+                seen_policies.add(chain_name)
+                if pol not in {"ACCEPT", "DROP", "-"}:
+                    raise ValueError(f"line {lineno}: invalid chain policy '{pol}' on ':{chain_name}'")
+                if chain_name == target_chain:
+                    if pol == "-":
+                        raise ValueError(f"line {lineno}: target chain '{target_chain}' has no built-in policy")
+                    target_policy = pol == "ACCEPT"
+            continue
+
+        if effective_table != "filter":
+            raise ValueError(
+                f"line {lineno}: unsupported active rule in non-filter table '*{effective_table}'"
+            )
+
+        if head == "-P":
+            if len(tokens) != 3 or tokens[2] not in {"ACCEPT", "DROP"}:
+                raise ValueError(f"line {lineno}: malformed iptables -P policy directive")
+            if tokens[1] in seen_policies:
+                raise ValueError(f"line {lineno}: duplicate policy for chain '{tokens[1]}'")
+            seen_policies.add(tokens[1])
+            if tokens[1] == target_chain:
+                target_policy = tokens[2] == "ACCEPT"
+            continue
+
+        if head == "-A":
+            parsed = _parse_append_rule(tokens, lineno, target_chain)
+            if parsed is not None:
+                rules.extend(parsed)
+            continue
+
+        raise ValueError(f"line {lineno}: unsupported iptables directive '{head}'")
+
+    if current_table is not None:
+        raise ValueError(f"truncated iptables-save table '*{current_table}': missing COMMIT")
+
+    families = {rule[2] for rule in rules if rule[2] != 0}
+    if len(families) > 1:
+        raise ValueError("mixed IPv4 and IPv6 rules in single iptables-save file")
+    table_af = next(iter(families), 0)
+
+    if target_policy is not None:
+        rules.append((f"IPT:{target_chain}:POLICY", target_policy, table_af, ((0, 256), (0, 65536), None, None)))
+
+    return rules
