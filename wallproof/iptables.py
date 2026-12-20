@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import shlex
-
 from .models import (
     L4_PORT_SPANS,
     OptSpan,
@@ -18,30 +16,83 @@ from .parsers import make_rule, net_range, parse_proto, port_span
 _IPT_START_TOKENS: frozenset[str] = frozenset({"-A", "-P", "-I", "-D", "-R", "-N", "-F", "-X"})
 _KNOWN_IPT_TABLES: frozenset[str] = frozenset({"filter", "nat", "mangle", "raw", "security"})
 _BUILTIN_FILTER_CHAINS: frozenset[str] = frozenset({"INPUT", "FORWARD", "OUTPUT"})
+_IPT_REJECT_V4: frozenset[str] = frozenset({
+    "icmp-net-unreachable",
+    "icmp-host-unreachable",
+    "icmp-port-unreachable",
+    "icmp-proto-unreachable",
+    "icmp-net-prohibited",
+    "icmp-host-prohibited",
+    "icmp-admin-prohibited",
+})
+_IPT_REJECT_V6: frozenset[str] = frozenset({
+    "icmp6-no-route",
+    "no-route",
+    "icmp6-adm-prohibited",
+    "adm-prohibited",
+    "icmp6-addr-unreachable",
+    "addr-unreach",
+    "icmp6-port-unreachable",
+    "port-unreach",
+})
+_IPT_REJECT_TCP: frozenset[str] = frozenset({"tcp-reset"})
 
 
-def _check_unspaced_inline_comment(raw: str, lineno: int) -> None:
-    """Reject unspaced '#' characters outside quotes (e.g. '-j ACCEPT#x')."""
-    quote: str | None = None
-    escaped = False
-    for idx, ch in enumerate(raw):
-        if escaped:
-            escaped = False
+def _tokenize_iptables_line(raw: str, lineno: int) -> list[str]:
+    """Tokenize an iptables-save line matching iptables-restore double-quote semantics strictly.
+
+    Unlike POSIX shlex, upstream iptables-restore (xshared.c) recognizes only double quotes
+    (`"`), not single quotes (`'`) or unquoted backslashes (`\\`). Failing closed on unquoted
+    `\\`, unquoted `'`, glued quotes, unknown escapes, or unspaced `#` closes tokenizer
+    differential smuggling attacks completely.
+    """
+    tokens: list[str] = []
+    idx = 0
+    n = len(raw)
+    while idx < n:
+        while idx < n and raw[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        if raw[idx] == "#":
+            break
+        if raw[idx] == '"':
+            idx += 1
+            buf: list[str] = []
+            closed = False
+            while idx < n:
+                ch = raw[idx]
+                if ch == "\\":
+                    if idx + 1 >= n or raw[idx + 1] not in {'"', "\\"}:
+                        raise ValueError(f"line {lineno}: unsupported backslash escape in iptables-save quotes")
+                    buf.append(raw[idx + 1])
+                    idx += 2
+                    continue
+                if ch == '"':
+                    closed = True
+                    idx += 1
+                    break
+                buf.append(ch)
+                idx += 1
+            if not closed:
+                raise ValueError(f"line {lineno}: unclosed double quote in iptables-save line")
+            if idx < n and not raw[idx].isspace():
+                raise ValueError(f"line {lineno}: trailing text attached to closing quote in iptables-save line")
+            tokens.append("".join(buf))
             continue
-        if ch == "\\" and quote != "'":
-            escaped = True
-            continue
-        if quote is not None:
-            if ch == quote:
-                quote = None
-            continue
-        if ch in {"'", '"'}:
-            quote = ch
-            continue
-        if ch == "#":
-            if idx > 0 and not raw[idx - 1].isspace():
+
+        start = idx
+        while idx < n and not raw[idx].isspace():
+            ch = raw[idx]
+            if ch == "#":
                 raise ValueError(f"line {lineno}: inline '#' comment must be preceded by whitespace")
-            return
+            if ch in {"\\", "'", '"'}:
+                raise ValueError(
+                    f"line {lineno}: unsupported unquoted '{ch}' in iptables-save line (use double quotes)"
+                )
+            idx += 1
+        tokens.append(raw[start:idx])
+    return tokens
 
 
 def looks_like_iptables(cleaned_text: str) -> bool:
@@ -130,7 +181,7 @@ def _parse_append_rule(tokens: list[str], lineno: int) -> tuple[str, list[Rule]]
     used_single_dport = False
     action: bool | None = None
     is_reject = False
-    reject_with_seen = False
+    reject_with: str | None = None
     comment_seen = False
     active_modules: set[str] = set()
 
@@ -223,20 +274,28 @@ def _parse_append_rule(tokens: list[str], lineno: int) -> tuple[str, list[Rule]]
                 raise ValueError(f"line {lineno}: unsupported iptables jump target '{target}'")
             idx += 2
         elif tok == "--reject-with":
-            if not is_reject or reject_with_seen or idx + 1 >= n:
+            if not is_reject or reject_with is not None or idx + 1 >= n:
                 raise ValueError(f"line {lineno}: --reject-with requires -j REJECT and a single reject type")
             rej_val = tokens[idx + 1]
-            if not rej_val or rej_val.startswith("-") or not all(
-                ch.isascii() and (ch.isalnum() or ch in "-_") for ch in rej_val
-            ):
-                raise ValueError(f"line {lineno}: invalid --reject-with value {rej_val!r}")
-            reject_with_seen = True
+            if rej_val not in (_IPT_REJECT_V4 | _IPT_REJECT_V6 | _IPT_REJECT_TCP):
+                raise ValueError(f"line {lineno}: invalid or unsupported --reject-with type {rej_val!r}")
+            reject_with = rej_val
             idx += 2
         else:
             raise ValueError(f"line {lineno}: unsupported iptables option '{tok}'")
 
     if action is None:
         raise ValueError(f"line {lineno}: iptables rule missing required -j ACCEPT|DROP|REJECT target")
+    if reject_with == "tcp-reset" and proto != (6, 7):
+        raise ValueError(f"line {lineno}: --reject-with tcp-reset requires -p tcp")
+    if reject_with in _IPT_REJECT_V4:
+        if proto_af == 6:
+            raise ValueError(f"line {lineno}: IPv4 --reject-with '{reject_with}' incompatible with IPv6 protocol")
+        proto_af = 4
+    elif reject_with in _IPT_REJECT_V6:
+        if proto_af == 4:
+            raise ValueError(f"line {lineno}: IPv6 --reject-with '{reject_with}' incompatible with IPv4 protocol")
+        proto_af = 6
     if "tcp" in active_modules and proto != (6, 7):
         raise ValueError(f"line {lineno}: -m tcp requires -p tcp")
     if "udp" in active_modules and proto != (17, 18):
@@ -285,31 +344,26 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
         if not stripped or stripped.startswith("#"):
             continue
 
-        _check_unspaced_inline_comment(raw, lineno)
-        no_comment = stripped.split("#", 1)[0].strip()
-        if no_comment.startswith("*"):
+        tokens = _tokenize_iptables_line(raw, lineno)
+        if not tokens:
+            continue
+
+        if len(tokens) == 1 and tokens[0].startswith("*"):
             if current_table is not None:
-                raise ValueError(f"line {lineno}: table '*{current_table}' missing COMMIT before {no_comment}")
-            table_name = no_comment[1:]
+                raise ValueError(f"line {lineno}: table '*{current_table}' missing COMMIT before {tokens[0]}")
+            table_name = tokens[0][1:]
             if table_name not in _KNOWN_IPT_TABLES:
-                raise ValueError(f"line {lineno}: invalid or unsupported iptables table header {no_comment!r}")
+                raise ValueError(f"line {lineno}: invalid or unsupported iptables table header {tokens[0]!r}")
             if table_name in seen_tables:
                 raise ValueError(f"line {lineno}: duplicate iptables table '*{table_name}'")
             seen_tables.add(table_name)
             current_table = table_name
             continue
 
-        if no_comment == "COMMIT":
+        if len(tokens) == 1 and tokens[0] == "COMMIT":
             if current_table is None:
                 raise ValueError(f"line {lineno}: COMMIT outside any iptables table block")
             current_table = None
-            continue
-
-        try:
-            tokens = shlex.split(raw, comments=True, posix=True)
-        except ValueError as err:
-            raise ValueError(f"line {lineno}: malformed iptables quoting: {err}") from None
-        if not tokens:
             continue
 
         if current_table is None:

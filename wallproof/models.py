@@ -224,6 +224,8 @@ def validate_raw_rules(rules: list[Rule]) -> None:
             lo, hi = span
             if type(lo) is not int or type(hi) is not int or not 0 <= lo < hi <= limit:
                 raise ValueError(f"rule {rid}: invalid half-open span ({lo!r}, {hi!r}) on dim {dim}")
+        if port != (0, 65536) and proto not in L4_PORT_SPANS:
+            raise ValueError(f"rule {rid}: destination ports are only valid for TCP/UDP")
         ip_limit = 1 << (32 if fam == 4 else 128)
         for dim, span in ((2, src), (3, dst)):
             if span is None:
@@ -237,16 +239,23 @@ def validate_raw_rules(rules: list[Rule]) -> None:
                 raise ValueError(f"rule {rid}: invalid half-open IP span ({lo!r}, {hi!r}) on dim {dim}")
 
 
-def validate_family_rules(rules: list[FamilyRule], af: int) -> None:
+def validate_family_rules(rules: list[FamilyRule] | tuple[FamilyRule, ...], af: int) -> None:
     """Validate raw half-open 4D spans on direct API calls (lo < hi within domain bounds)."""
     af_val = validate_af(af)
+    if not isinstance(rules, (list, tuple)):
+        raise ValueError(f"expected family rule sequence, got {type(rules).__name__}")
     hi_ip = 1 << (32 if af_val == 4 else 128)
     limits = (256, 65536, hi_ip, hi_ip)
-    for rid, allow, box in rules:
+    for idx, item in enumerate(rules):
+        if type(item) is not tuple or len(item) != 3:
+            raise ValueError(f"rule[{idx}]: expected 3-tuple (id, allow, box)")
+        rid, allow, box = item
+        if not isinstance(rid, str):
+            raise ValueError(f"rule[{idx}]: rule id must be str, got {type(rid).__name__}")
         if type(allow) is not bool:
             raise ValueError(f"expected boolean for rule {rid} allow, got {type(allow).__name__}: {allow!r}")
-        if len(box) != 4:
-            raise ValueError(f"rule {rid}: expected 4D box, got {len(box)}")
+        if type(box) is not tuple or len(box) != 4:
+            raise ValueError(f"rule {rid}: expected 4D box tuple")
         for dim, span in enumerate(box):
             if type(span) is not tuple or len(span) != 2:
                 raise ValueError(f"rule {rid}: invalid span on dim {dim}: {span!r}")
@@ -255,3 +264,5 @@ def validate_family_rules(rules: list[FamilyRule], af: int) -> None:
                 raise ValueError(f"rule {rid}: span bounds must be strict int on dim {dim}")
             if not 0 <= lo < hi <= limits[dim]:
                 raise ValueError(f"rule {rid}: invalid half-open span ({lo}, {hi}) on dim {dim}")
+        if box[1] != (0, 65536) and box[0] not in L4_PORT_SPANS:
+            raise ValueError(f"rule {rid}: destination ports are only valid for TCP/UDP")

@@ -24,9 +24,15 @@ from .models import (
 
 
 def ip_cidrs(af: int, span: Span) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
-    """Convert a half-open integer IP range [lo, hi) into minimal CIDR prefix blocks."""
+    """Convert a validated half-open integer IP range [lo, hi) into minimal CIDR prefix blocks."""
     af_val = validate_af(af)
-    return list(ipaddress.summarize_address_range(IP[af_val](span[0]), IP[af_val](span[1] - 1)))
+    hi_ip = 1 << (32 if af_val == 4 else 128)
+    if type(span) is not tuple or len(span) != 2:
+        raise ValueError(f"invalid IP span: {span!r}")
+    lo, hi = span
+    if type(lo) is not int or type(hi) is not int or not 0 <= lo < hi <= hi_ip:
+        raise ValueError(f"invalid half-open IPv{af_val} span: ({lo!r}, {hi!r})")
+    return list(ipaddress.summarize_address_range(IP[af_val](lo), IP[af_val](hi - 1)))
 
 
 def fmt_witness(
@@ -124,7 +130,7 @@ def run_diff(
     cidr_axis = 3 if eg else 2
     families: list[dict[str, Any]] = []
 
-    for af in _active_families(rules_a + rules_b, def_a, def_b):
+    for af in _active_families(list(rules_a) + list(rules_b), def_a, def_b):
         fa = family_rules(rules_a, af)
         fb = family_rules(rules_b, af)
         res = diff_family(fa, fb, def_a, def_b, af, state_limit)
@@ -168,9 +174,11 @@ def run_shadow(rules: list[Rule], max_states: int = 100000) -> list[dict[str, An
         shadowed_by_af[af] = {entry["rule"]: entry for entry in fam_shadows}
 
     dead: list[dict[str, Any]] = []
-    for idx, (rid, _allow, rule_af, _box) in enumerate(rules):
-        if rid.startswith("IPT:") and rid.endswith(":POLICY"):
-            # Built-in netfilter chain policies are mandatory fallbacks, never deletable dead rules.
+    last_idx = len(rules) - 1
+    full_policy_box = ((0, 256), (0, 65536), None, None)
+    for idx, (rid, _allow, rule_af, rule_box) in enumerate(rules):
+        if idx == last_idx and rule_box == full_policy_box and rid.startswith("IPT:") and rid.endswith(":POLICY"):
+            # Built-in netfilter terminal chain policy is a mandatory fallback, never a deletable rule.
             continue
         key = f"{idx}\0{rid}"
         required_afs = [rule_af] if rule_af else families

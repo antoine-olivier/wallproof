@@ -24,6 +24,9 @@ from .models import (
 _ANY_FAMILY: dict[str, int] = {"any": 0, "any4": 4, "any6": 6}
 _PROTO_FAMILY: dict[str, int] = {"ip": 4, "ipv6": 6}
 _ICMP_FAMILY: dict[Span, int] = {(1, 2): 4, (58, 59): 6}
+_AWS_WRAPPER_KEYS: frozenset[str] = frozenset({"NetworkAcls", "SecurityGroups"})
+_AWS_V4_RANGE_KEYS: frozenset[str] = frozenset({"CidrIp", "Description"})
+_AWS_V6_RANGE_KEYS: frozenset[str] = frozenset({"CidrIpv6", "Description"})
 _SG_ONLY_KEYS: frozenset[str] = frozenset({
     "FromPort",
     "ToPort",
@@ -32,6 +35,10 @@ _SG_ONLY_KEYS: frozenset[str] = frozenset({
     "Ipv6Ranges",
     "UserIdGroupPairs",
     "PrefixListIds",
+    "IpPermissions",
+    "IpPermissionsEgress",
+    "SecurityGroups",
+    "NetworkAcls",
 })
 _NACL_ONLY_KEYS: frozenset[str] = frozenset({
     "PortRange",
@@ -42,6 +49,9 @@ _NACL_ONLY_KEYS: frozenset[str] = frozenset({
     "Ipv6CidrBlock",
     "Protocol",
     "Egress",
+    "Entries",
+    "SecurityGroups",
+    "NetworkAcls",
 })
 
 
@@ -246,10 +256,30 @@ def make_rule(
     daf: int,
     paf: int = 0,
 ) -> Rule:
-    """Construct a normalized rule after enforcing IPv4/IPv6 isolation and L4 port validity."""
+    """Construct a normalized rule after enforcing strict spans, IPv4/IPv6 isolation, and L4 ports."""
+    if not isinstance(rid, str):
+        raise ValueError(f"rule id must be str, got {type(rid).__name__}")
+    require_strict_bool(allow, "allow")
     for label, fam_val in (("saf", saf), ("daf", daf), ("paf", paf)):
         if type(fam_val) is not int or fam_val not in {0, 4, 6}:
             raise ValueError(f"invalid IP family {label}={fam_val!r} in rule {rid}")
+    for dim_name, span, limit in (("proto", proto, 256), ("port", port, 65536)):
+        if type(span) is not tuple or len(span) != 2:
+            raise ValueError(f"invalid {dim_name} span {span!r} in rule {rid}")
+        lo, hi = span
+        if type(lo) is not int or type(hi) is not int or not 0 <= lo < hi <= limit:
+            raise ValueError(f"invalid half-open {dim_name} span ({lo!r}, {hi!r}) in rule {rid}")
+    for dim_name, opt_span, fam_val in (("src", src, saf), ("dst", dst, daf)):
+        if opt_span is None:
+            continue
+        if fam_val == 0:
+            raise ValueError(f"explicit {dim_name} IP span requires af 4 or 6 in rule {rid}")
+        ip_limit = 1 << (32 if fam_val == 4 else 128)
+        if type(opt_span) is not tuple or len(opt_span) != 2:
+            raise ValueError(f"invalid {dim_name} IP span {opt_span!r} in rule {rid}")
+        lo, hi = opt_span
+        if type(lo) is not int or type(hi) is not int or not 0 <= lo < hi <= ip_limit:
+            raise ValueError(f"invalid half-open {dim_name} IP span ({lo!r}, {hi!r}) in rule {rid}")
     icmp_af = _ICMP_FAMILY.get(proto, 0)
     families = {saf, daf, paf, icmp_af} - {0}
     if len(families) > 1:
@@ -421,6 +451,9 @@ def _parse_aws_sg(perms: list[Any], egress: bool, allow_dynamic_refs: bool = Fal
             cidr = _extract_single_cidr(rng, "CidrIp", "CidrIpv6")
             if cidr[1] != 4:
                 raise ValueError("AWS SG IpRanges entry must contain IPv4 CidrIp")
+            extra_v4 = sorted(set(rng.keys()) - _AWS_V4_RANGE_KEYS)
+            if extra_v4:
+                raise ValueError(f"AWS SG IpRanges entry contains unsupported key(s): {', '.join(extra_v4)}")
             rules.append(
                 make_rule(
                     f"SG#{perm_idx}.{rng_idx}",
@@ -435,6 +468,9 @@ def _parse_aws_sg(perms: list[Any], egress: bool, allow_dynamic_refs: bool = Fal
             cidr = _extract_single_cidr(rng, "CidrIp", "CidrIpv6")
             if cidr[1] != 6:
                 raise ValueError("AWS SG Ipv6Ranges entry must contain IPv6 CidrIpv6")
+            extra_v6 = sorted(set(rng.keys()) - _AWS_V6_RANGE_KEYS)
+            if extra_v6:
+                raise ValueError(f"AWS SG Ipv6Ranges entry contains unsupported key(s): {', '.join(extra_v6)}")
             rules.append(
                 make_rule(
                     f"SG#{perm_idx}.{offset + rng_idx}",
@@ -473,6 +509,11 @@ def parse_aws_json(doc: Any, egress: bool = False) -> list[Rule]:
             raise ValueError("unrecognized JSON firewall format")
         if doc.get("NextToken") not in (None, ""):
             raise ValueError("truncated AWS paginated export (NextToken present); fetch all pages first")
+        nested_wrappers = sorted(_AWS_WRAPPER_KEYS & doc.keys())
+        if nested_wrappers:
+            raise ValueError(
+                f"ambiguous JSON containing nested AWS wrapper key(s): {', '.join(nested_wrappers)}"
+            )
 
         has_entries = "Entries" in doc
         has_sg = "IpPermissions" in doc or "IpPermissionsEgress" in doc
@@ -540,13 +581,14 @@ def _flush_cisco_block(
     if not block_items:
         return []
     seqs = [seq for seq, _act, _rule in block_items]
+    has_permit = any(act == "permit" for _seq, act, _rule in block_items)
     has_cisco = any(act in {"permit", "deny"} for _seq, act, _rule in block_items)
     has_compact = any(act in {"allow", "drop"} for _seq, act, _rule in block_items)
     has_seq = any(seq is not None for seq in seqs)
     has_unseq = any(seq is None for seq in seqs)
-    if has_cisco and has_compact and has_seq:
+    if (has_permit and has_compact) or (has_cisco and has_compact and has_seq):
         raise ValueError(
-            "ambiguous mix of Cisco permit/deny and compact allow/drop actions with sequence numbers"
+            "ambiguous mix of Cisco permit/deny and compact allow/drop actions in the same policy block"
         )
     enforce_seq = is_named_block or (has_cisco and not has_compact and has_seq)
     if not enforce_seq:
@@ -562,6 +604,39 @@ def _flush_cisco_block(
             seen.add(seq)
         block_items.sort(key=lambda item: item[0] or 0)
     return [rule for _seq, _act, rule in block_items]
+
+
+def _validate_cisco_id(token: str, lineno: int, label: str) -> int:
+    """Parse a positive canonical base-10 Cisco sequence or ACL ID (rejecting leading zeros)."""
+    if not (token.isascii() and token.isdigit()):
+        raise ValueError(f"line {lineno}: invalid Cisco {label} {token!r}")
+    if len(token) > 1 and token.startswith("0"):
+        raise ValueError(f"line {lineno}: Cisco {label} must not have leading zeros: {token!r}")
+    val = int(token)
+    if val <= 0:
+        raise ValueError(f"line {lineno}: Cisco {label} must be >= 1, got {val}")
+    return val
+
+
+def _is_cisco_remark_line(raw: str, lineno: int) -> bool:
+    """Return True for valid Cisco remark lines before inline-comment stripping; reject bad IDs."""
+    raw_tokens = raw.split()
+    if not raw_tokens:
+        return False
+    rl = [tok.lower() for tok in raw_tokens]
+    if rl[0] == "remark":
+        return True
+    if len(raw_tokens) >= 2 and rl[1] == "remark":
+        _validate_cisco_id(raw_tokens[0], lineno, "sequence number")
+        return True
+    if rl[0] == "access-list" and len(raw_tokens) >= 3:
+        remark_pos = 3 if len(raw_tokens) >= 4 and rl[2] == "extended" else 2
+        if rl[remark_pos] == "remark":
+            acl_num = _validate_cisco_id(raw_tokens[1], lineno, "numbered access-list ID")
+            if not (100 <= acl_num <= 199 or 2000 <= acl_num <= 2699):
+                raise ValueError(f"line {lineno}: standard Cisco ACL {acl_num} is not supported (extended only)")
+            return True
+    return False
 
 
 def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> list[Rule]:
@@ -605,6 +680,11 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
     has_bare_rules = False
 
     for lineno, raw in enumerate(strict_lines, 1):
+        lead = raw.lstrip()
+        if not lead or lead[0] in {"#", "!"}:
+            continue
+        if _is_cisco_remark_line(raw, lineno):
+            continue
         stripped = _strip_inline_comment(raw, lineno)
         tokens = stripped.split()
         if not tokens:
@@ -630,7 +710,7 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
 
         seq_num: int | None = None
         if lower[0].isascii() and lower[0].isdigit():
-            seq_num = int(tokens[0])
+            seq_num = _validate_cisco_id(tokens[0], lineno, "sequence number")
             rid, pos = f"#{tokens[0]}", 1
         else:
             rid, pos = f"#{lineno}", 0
@@ -642,16 +722,11 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
             pos = 3 if len(tokens) > 3 and lower[2] == "extended" else 2
             is_numbered_acl = True
 
-        if pos < len(tokens) and lower[pos] == "remark":
-            continue
-
         if is_numbered_acl:
             assert acl_num_tok is not None
             if seen_named_afs or has_bare_rules:
                 raise ValueError(f"line {lineno}: cannot mix named or bare rules with numbered Cisco access-lists")
-            if not (acl_num_tok.isascii() and acl_num_tok.isdigit()):
-                raise ValueError(f"line {lineno}: invalid Cisco numbered access-list ID {acl_num_tok!r}")
-            acl_num = int(acl_num_tok)
+            acl_num = _validate_cisco_id(acl_num_tok, lineno, "numbered access-list ID")
             if not (100 <= acl_num <= 199 or 2000 <= acl_num <= 2699):
                 raise ValueError(f"line {lineno}: standard Cisco ACL {acl_num} is not supported (extended only)")
             if numbered_acl_id is not None and numbered_acl_id != acl_num_tok:
@@ -683,12 +758,11 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
             raise ValueError(f"line {lineno}: Cisco access-list only supports 'permit'/'deny', got '{tokens[pos]}'")
 
         strict_cisco = in_cisco_acl or action == "permit"
-        if seq_num is not None and seq_num <= 0:
-            raise ValueError(f"line {lineno}: rule sequence number must be >= 1, got {seq_num}")
 
         is_cisco = action in {"permit", "deny"}
+        proto_tok_low = lower[pos + 1]
         proto_span = parse_proto(tokens[pos + 1], allow_minus_one=False)
-        proto_family = _PROTO_FAMILY.get(lower[pos + 1], 0)
+        proto_family = _PROTO_FAMILY.get(proto_tok_low, 0)
         block_af = 4 if is_numbered_acl else (current_af or 0)
         if proto_family and block_af and proto_family != block_af:
             raise ValueError(f"line {lineno}: IPv{proto_family} protocol inside IPv{block_af} ACL block")
@@ -698,9 +772,10 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
         dst, daf, nxt = parse_addr(tokens, nxt, is_src=False, cisco=is_cisco)
         port_tokens = tokens[nxt:]
         if port_tokens:
-            if strict_cisco and [tok.lower() for tok in port_tokens] == ["any"]:
+            port_low = [tok.lower() for tok in port_tokens]
+            if (strict_cisco or (is_cisco and proto_tok_low in {"ip", "ipv6"})) and port_low == ["any"]:
                 raise ValueError(f"line {lineno}: Cisco IOS rules do not accept trailing 'any' port tokens")
-            if [tok.lower() for tok in port_tokens] != ["any"] and proto_span not in L4_PORT_SPANS:
+            if port_low != ["any"] and proto_span not in L4_PORT_SPANS:
                 raise ValueError(f"line {lineno}: destination ports are only valid for TCP/UDP rules")
         port = parse_port(port_tokens, cisco_only=strict_cisco, proto=proto_span)
 

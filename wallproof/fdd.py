@@ -48,8 +48,9 @@ def family_rules(rules: list[Rule], af: int) -> list[FamilyRule]:
 
 
 def prune(mask: int, wild: int) -> int:
-    """Strip rules strictly below the highest-priority active full-suffix wildcard in O(1).
+    """Strip rules strictly below the highest-priority active full-suffix wildcard.
 
+    Runs in word-parallel bigint bit-ops O(n/w) (O(1) on <= 64-rule machine-word policies).
     Why this works: if rule k is active in `mask` AND covers 100% of the remaining axes
     (bit k is set in `wild`), then rule k matches every remaining packet in the current
     sub-box, so no lower-priority rule j > k can ever win.
@@ -248,8 +249,13 @@ def diff_family(
     def sweep_dim(dim: int, mask_a: int, mask_b: int) -> Iterator[tuple[int, int, int, int]]:
         cur_a, ev_a = sweep_side(False, dim, mask_a)
         cur_b, ev_b = sweep_side(True, dim, mask_b)
+        coords = sorted(ev_a.keys() | ev_b.keys())
+        coords.append(bounds[dim])
+        work_budget[0] -= len(coords)
+        if work_budget[0] < 0:
+            raise BudgetExceeded()
         pos = 0
-        for nxt in sorted(ev_a.keys() | ev_b.keys()) + [bounds[dim]]:
+        for nxt in coords:
             yield pos, nxt, prune(cur_a, wild_a[dim + 1]), prune(cur_b, wild_b[dim + 1])
             cur_a ^= ev_a.get(nxt, 0)
             cur_b ^= ev_b.get(nxt, 0)
