@@ -27,7 +27,16 @@ def _assert_valid_sarif_2_1_0(tc: unittest.TestCase, doc: dict) -> None:
     tc.assertEqual(driver["name"], "wallproof")
     tc.assertIsInstance(driver["version"], str)
     rules = driver["rules"]
-    rule_ids = {r["id"] for r in rules}
+    tc.assertIsInstance(rules, list)
+    valid_levels = {"error", "warning", "note", "none"}
+    rule_ids = set()
+    for rule_def in rules:
+        tc.assertIsInstance(rule_def["id"], str)
+        tc.assertIsInstance(rule_def["name"], str)
+        tc.assertIsInstance(rule_def["shortDescription"]["text"], str)
+        tc.assertIn(rule_def["defaultConfiguration"]["level"], valid_levels)
+        tc.assertTrue(rule_def["helpUri"].startswith("https://"))
+        rule_ids.add(rule_def["id"])
     tc.assertTrue({"WP001", "WP002", "WP003", "WP004"}.issubset(rule_ids))
 
     for res in run["results"]:

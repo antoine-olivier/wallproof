@@ -1,7 +1,7 @@
 """Deterministic in-memory AST self-mutation testing suite (100% real-suite kill-rate gate).
 
-Proves that wallproof's REAL test suite (zero private helper checks) is genuinely non-circular:
-35 surgical semantic bugs are injected across ALL 8 production modules in memory (zero files
+Verifies non-circular fault detection across wallproof's REAL test suite (zero private helpers):
+42 surgical semantic bugs are injected across ALL 8 production modules in memory (zero files
 touched on disk), and every single mutant must be KILLED by real `unittest.TestCase` methods
 dynamically loaded from the main test suite (0 surviving mutants allowed).
 """
@@ -423,6 +423,48 @@ def _disable_cli_output_collision(fn: ast.FunctionDef) -> bool:
     return True
 
 
+def _disable_dual_cidr_guard(fn: ast.FunctionDef) -> bool:
+    """Disable `if has_v4 and has_v6` dual-CIDR guard in `_extract_single_cidr`."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.If) and isinstance(node.test, ast.BoolOp) and isinstance(node.test.op, ast.And):
+            names = {v.id for v in node.test.values if isinstance(v, ast.Name)}
+            if names == {"has_v4", "has_v6"}:
+                node.test = ast.Constant(value=False)
+                return True
+    return False
+
+
+def _disable_iptables_unquoted_quote_guard(fn: ast.FunctionDef) -> bool:
+    """Disable unquoted backslash/single-quote rejection in `_tokenize_iptables_line`."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
+            if isinstance(node.test.left, ast.Name) and node.test.left.id == "ch":
+                if any(isinstance(op, ast.In) for op in node.test.ops):
+                    node.test = ast.Constant(value=False)
+                    return True
+    return False
+
+
+def _disable_svg_truncated_unknown_cell(fn: ast.FunctionDef) -> bool:
+    """Disable marking uncovered cells as `'unknown'` when `r_af in truncated_afs` in `render_svg`."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
+            if isinstance(node.test.left, ast.Name) and node.test.left.id == "r_af":
+                if any(isinstance(c, ast.Name) and c.id == "truncated_afs" for c in node.test.comparators):
+                    node.test = ast.Constant(value=False)
+                    return True
+    return False
+
+
+def _disable_cli_samefile_guard(fn: ast.FunctionDef) -> bool:
+    """Disable `os.path.samefile` fallback in `_same_file_or_path` (leaving hardlinks uncaught)."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Try):
+            node.body = [ast.Return(value=ast.Constant(value=False))]
+            return True
+    return False
+
+
 def _invert_cli_diff_exit_code(fn: ast.FunctionDef) -> bool:
     for node in ast.walk(fn):
         if isinstance(node, ast.Assign):
@@ -451,8 +493,8 @@ def _disable_cli_chain_requires_iptables(fn: ast.FunctionDef) -> bool:
 
 
 class SelfMutationKillRateTests(unittest.TestCase):
-    def test_35_surgical_ast_mutants_across_all_8_modules_killed_by_real_suite(self) -> None:
-        """Verify 35/35 injected semantic bugs across ALL 8 production modules are killed by real tests."""
+    def test_surgical_ast_mutants_across_all_8_modules_killed_by_real_suite(self) -> None:
+        """Verify 42/42 injected semantic bugs across ALL 8 production modules are killed by real tests."""
         mutants: list[
             tuple[
                 str,
@@ -625,6 +667,22 @@ class SelfMutationKillRateTests(unittest.TestCase):
              _disable_cli_output_collision,
              "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
              "test_v4_p1_svg_overlap_cells_truncation_xml_and_cli_collision_json"),
+            ("M39_parsers_dual_cidr", mod_parsers, "parsers.py", "_extract_single_cidr",
+             _disable_dual_cidr_guard,
+             "tests.test_precision_hostile", "AmbiguousInputContractTests",
+             "test_aws_json_rejects_dual_ipv4_and_ipv6_cidr_in_same_entry"),
+            ("M40_ipt_tokenizer_quote", mod_iptables, "iptables.py", "_tokenize_iptables_line",
+             _disable_iptables_unquoted_quote_guard,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_v5_p1_iptables_strict_tokenizer_and_reject_with_semantics"),
+            ("M41_svg_trunc_unknown", mod_svg, "svg.py", "render_svg",
+             _disable_svg_truncated_unknown_cell,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_v5_p1_svg_truncated_unknown_cells_view_count_fit_and_sarif_copy"),
+            ("M42_cli_samefile_guard", mod_cli, "cli.py", "_same_file_or_path",
+             _disable_cli_samefile_guard,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_v5_p1_cli_samefile_shadow_policy_guard_api_parity_and_work_budget"),
         ]
 
         covered_modules = {filename for _, _, filename, _, _, _, _, _ in mutants}

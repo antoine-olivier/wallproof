@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import wallproof
 
@@ -181,13 +182,16 @@ class MalformedInputContractTests(unittest.TestCase):
 
     def test_aws_json_rejects_bool_and_float_integers(self) -> None:
         bad_docs = [
-            {"Entries": [{"RuleNumber": True, "Protocol": "6", "RuleAction": "allow", "CidrBlock": "10.0.0.0/8"}]},
-            {"Entries": [{"RuleNumber": 100.9, "Protocol": "6", "RuleAction": "allow", "CidrBlock": "10.0.0.0/8"}]},
+            {"Entries": [{"RuleNumber": True, "Protocol": "6", "RuleAction": "allow", "Egress": False,
+                          "PortRange": {"From": 80, "To": 80}, "CidrBlock": "10.0.0.0/8"}]},
+            {"Entries": [{"RuleNumber": 100.9, "Protocol": "6", "RuleAction": "allow", "Egress": False,
+                          "PortRange": {"From": 80, "To": 80}, "CidrBlock": "10.0.0.0/8"}]},
             {
                 "Entries": [{
                     "RuleNumber": 100,
                     "Protocol": "6",
                     "RuleAction": "allow",
+                    "Egress": False,
                     "CidrBlock": "10.0.0.0/8",
                     "PortRange": {"From": False, "To": 443},
                 }]
@@ -197,6 +201,7 @@ class MalformedInputContractTests(unittest.TestCase):
                     "RuleNumber": 100,
                     "Protocol": "6",
                     "RuleAction": "allow",
+                    "Egress": False,
                     "CidrBlock": "10.0.0.0/8",
                     "PortRange": {"From": 443, "To": 443.9},
                 }]
@@ -206,6 +211,7 @@ class MalformedInputContractTests(unittest.TestCase):
                     "RuleNumber": 100,
                     "Protocol": "1",
                     "RuleAction": "allow",
+                    "Egress": False,
                     "CidrBlock": "10.0.0.0/8",
                     "IcmpTypeCode": {"Type": False, "Code": -1},
                 }]
@@ -310,13 +316,20 @@ class MalformedInputContractTests(unittest.TestCase):
                     wallproof.parse_policy(bad_rule)
 
         mismatched_aws = [
-            {"Entries": [{"RuleNumber": 10, "Protocol": "6", "RuleAction": "allow", "CidrBlock": "2001:db8::/32"}]},
-            {"Entries": [{"RuleNumber": 10, "Protocol": "6", "RuleAction": "allow", "Ipv6CidrBlock": "10.0.0.0/8"}]},
-            {"IpPermissions": [{"IpProtocol": "tcp", "IpRanges": [{"CidrIp": "2001:db8::/32"}]}]},
-            {"IpPermissions": [{"IpProtocol": "tcp", "IpRanges": [{"CidrIpv6": "2001:db8::/32"}]}]},
-            {"IpPermissions": [{"IpProtocol": "tcp", "Ipv6Ranges": [{"CidrIpv6": "10.0.0.0/8"}]}]},
-            {"IpPermissions": [{"IpProtocol": "tcp", "Ipv6Ranges": [{"CidrIp": "10.0.0.0/8"}]}]},
-            {"IpPermissions": [{"IpProtocol": "tcp", "UserIdGroupPairs": False, "IpRanges": [{"CidrIp": "10.0.0.0/8"}]}]},
+            {"Entries": [{"RuleNumber": 10, "Protocol": "6", "RuleAction": "allow", "Egress": False,
+                          "PortRange": {"From": 80, "To": 80}, "CidrBlock": "2001:db8::/32"}]},
+            {"Entries": [{"RuleNumber": 10, "Protocol": "6", "RuleAction": "allow", "Egress": False,
+                          "PortRange": {"From": 80, "To": 80}, "Ipv6CidrBlock": "10.0.0.0/8"}]},
+            {"IpPermissions": [{"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80,
+                                "IpRanges": [{"CidrIp": "2001:db8::/32"}]}]},
+            {"IpPermissions": [{"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80,
+                                "IpRanges": [{"CidrIpv6": "2001:db8::/32"}]}]},
+            {"IpPermissions": [{"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80,
+                                "Ipv6Ranges": [{"CidrIpv6": "10.0.0.0/8"}]}]},
+            {"IpPermissions": [{"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80,
+                                "Ipv6Ranges": [{"CidrIp": "10.0.0.0/8"}]}]},
+            {"IpPermissions": [{"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80,
+                                "UserIdGroupPairs": False, "IpRanges": [{"CidrIp": "10.0.0.0/8"}]}]},
         ]
         for idx, doc in enumerate(mismatched_aws):
             with self.subTest(aws_case=idx):
@@ -383,6 +396,8 @@ class AmbiguousInputContractTests(unittest.TestCase):
                 "RuleNumber": 100,
                 "Protocol": "6",
                 "RuleAction": "allow",
+                "Egress": False,
+                "PortRange": {"From": 80, "To": 80},
                 "CidrBlock": "10.0.0.0/8",
                 "Ipv6CidrBlock": "2001:db8::/32",
             }]
@@ -390,12 +405,15 @@ class AmbiguousInputContractTests(unittest.TestCase):
         dual_sg = json.dumps({
             "IpPermissions": [{
                 "IpProtocol": "tcp",
+                "FromPort": 80,
+                "ToPort": 80,
                 "IpRanges": [{"CidrIp": "10.0.0.0/8", "CidrIpv6": "2001:db8::/32"}],
             }]
         })
         for raw in (dual_nacl, dual_sg):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError) as ctx:
                 wallproof.parse_policy(raw)
+            self.assertIn("dual CIDR", str(ctx.exception))
 
     def test_aws_json_rejects_mixed_nacl_and_sg_keys_or_wrappers(self) -> None:
         for doc in (
@@ -1667,6 +1685,174 @@ class AlgebraicAndPropertyFuzzingTests(unittest.TestCase):
                 rc3 = wallproof.main(["diff", str(big_a), str(big_b), "--max-states", "2", "--json"])
             self.assertEqual(rc3, 3)
             self.assertEqual(json.loads(out_j3.getvalue())["verdict"], "INCONCLUSIVE")
+
+    def test_v5_p1_iptables_strict_tokenizer_and_reject_with_semantics(self) -> None:
+        """Close iptables shlex tokenizer differentials (unquoted \\ / ') and validate --reject-with."""
+        smug_cases = [
+            "*filter\n:INPUT ACCEPT [0:0]\n-A INPUT -p tcp --dport 23 -m comment --comment x\\ --source=10.0.0.0/8 -j DROP\nCOMMIT\n",
+            "*filter\n:INPUT ACCEPT [0:0]\n-A INPUT -p tcp --dport 23 -m comment --comment x\\ -j DROP\nCOMMIT\n",
+            "*filter\n:INPUT ACCEPT [0:0]\n-A INPUT -p tcp --dport 23 -m comment --comment 'ops' -j DROP\nCOMMIT\n",
+            "*filter\n:INPUT ACCEPT [0:0]\n-A INPUT -p tcp --dport 23 -m comment --comment 'a --source=10.0.0.0/8' -j DROP\nCOMMIT\n",
+            '*filter\n:INPUT ACCEPT [0:0]\n-A INPUT -p tcp --dport 23 -m comment --comment "ok"glued -j DROP\nCOMMIT\n',
+            '*filter\n:INPUT ACCEPT [0:0]\n-A INPUT -p tcp --dport 23 -m comment --comment "bad\\x" -j DROP\nCOMMIT\n',
+            "*filter\n:INPUT DROP [0:0]\n-A INPUT -j REJECT --reject-with totally-fake\nCOMMIT\n",
+            "*filter\n:INPUT DROP [0:0]\n-A INPUT -p udp -j REJECT --reject-with tcp-reset\nCOMMIT\n",
+            "*filter\n:INPUT DROP [0:0]\n-A INPUT -s 2001:db8::/32 -j REJECT --reject-with icmp-port-unreachable\nCOMMIT\n",
+            "*filter\n:INPUT DROP [0:0]\n-A INPUT -s 10.0.0.0/8 -j REJECT --reject-with icmp6-adm-prohibited\nCOMMIT\n",
+        ]
+        for idx, raw in enumerate(smug_cases):
+            with self.subTest(ipt_case=idx):
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy(raw)
+
+        ok_ipt = (
+            '*filter\n:INPUT DROP [0:0]\n'
+            '-A INPUT -s 10.0.0.0/8 -p tcp --dport 22 -m comment --comment "allow \\"ops\\" ssh" -j ACCEPT\n'
+            '-A INPUT -p tcp --dport 23 -j REJECT --reject-with tcp-reset\n'
+            '-A INPUT -p udp --dport 53 -j REJECT --reject-with icmp-port-unreachable\n'
+            'COMMIT\n'
+        )
+        self.assertEqual(len(wallproof.parse_policy(ok_ipt)), 4)
+
+    def test_v5_p1_aws_nested_wrappers_range_whitelist_and_cisco_remarks(self) -> None:
+        """Reject nested AWS wrappers, misplaced range keys, bad Cisco IDs/mixes; allow remarks with !/#."""
+        sg = {"IpPermissions": [{"IpProtocol": "-1", "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}]}
+        bad_aws = [
+            {"NetworkAcls": [{"Entries": [], "SecurityGroups": [sg]}]},
+            {"SecurityGroups": [{"IpPermissions": [], "NetworkAcls": [{"Entries": []}]}]},
+            {"IpPermissions": [{"IpProtocol": "icmp", "IpRanges": [{"CidrIp": "0.0.0.0/0", "FromPort": 8, "ToPort": 0}]}]},
+            {"IpPermissions": [{"IpProtocol": "-1", "IpRanges": [{"CidrIp": "0.0.0.0/0", "PrefixListIds": [{"PrefixListId": "pl-1"}]}]}]},
+            {"IpPermissions": [{"IpProtocol": "-1", "Ipv6Ranges": [{"CidrIpv6": "::/0", "UserIdGroupPairs": [{"GroupId": "sg-1"}]}]}]},
+        ]
+        for idx, doc in enumerate(bad_aws):
+            with self.subTest(aws_case=idx):
+                with self.assertRaises(ValueError):
+                    wallproof.parse_aws_json(doc)
+
+        ok_sg = wallproof.parse_aws_json({
+            "IpPermissions": [{
+                "IpProtocol": "tcp",
+                "FromPort": 443,
+                "ToPort": 443,
+                "IpRanges": [{"CidrIp": "10.0.0.0/8", "Description": "prod"}],
+                "Ipv6Ranges": [{"CidrIpv6": "2001:db8::/32", "Description": "prod-v6"}],
+            }]
+        })
+        self.assertEqual(len(ok_sg), 2)
+
+        # Cisco remarks with punctuation (! and #) are valid free-form prose to EOL
+        ok_remarks = (
+            "ip access-list extended EDGE\n"
+            " remark Do NOT remove! ticket#1234\n"
+            " 10 remark Alert! #ops\n"
+            " 20 permit tcp any any eq 443\n"
+        )
+        self.assertEqual(len(wallproof.parse_policy(ok_remarks)), 1)
+        self.assertEqual(len(wallproof.parse_policy("access-list 101 remark DO NOT DELETE!\naccess-list 101 permit ip any any\n")), 1)
+
+        bad_cisco = [
+            "permit ip any any\ndrop ip any any\n",
+            "deny ip any any any\n",
+            "0 remark invalid zero seq\n",
+            "010 permit ip any any\n",
+            "access-list 0101 permit ip any any\n",
+            "access-list xyz remark bad id\n",
+        ]
+        for raw in bad_cisco:
+            with self.subTest(cisco_raw=raw.strip()):
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy(raw)
+
+    def test_v5_p1_svg_truncated_unknown_cells_view_count_fit_and_sarif_copy(self) -> None:
+        """SVG renders '?' on truncated box samples, accurate View counts, intact (truncated), and pure SARIF."""
+        # 1. Truncated >128 boxes must render '?' instead of false 'OK'
+        a = wallproof.parse_policy(
+            "\n".join(f"allow tcp 10.0.0.1 192.0.2.{i} 443" for i in range(128))
+            + "\nallow tcp 10.0.0.3 192.0.2.1 443"
+        )
+        b = wallproof.parse_policy("allow tcp 10.0.0.3 192.0.2.1 80\nallow tcp 10.0.0.2 192.0.2.1 443")
+        rep_trunc = wallproof.run_diff(a, b)
+        with tempfile.TemporaryDirectory() as tmp:
+            svg_p = pathlib.Path(tmp) / "trunc.svg"
+            wallproof.render_svg(rep_trunc, svg_p)
+            xml_t = svg_p.read_text(encoding="utf-8")
+        row_chunk = xml_t.split("10.0.0.3/32")[1].split("10.0.0.2/32")[0]
+        self.assertNotIn(">OK<", row_chunk)
+        self.assertIn(">?<", row_chunk)
+        self.assertIn("?=Truncated (&gt;128)", xml_t)
+
+        # 2. Single box expanding to 14 CIDRs must show exact View 8/14x1/1 (before [:8] cap)
+        r_a = wallproof.parse_policy("allow tcp 10.0.0.0/32 any4 443\nallow tcp 10.0.0.255/32 any4 443")
+        r_b = wallproof.parse_policy("allow tcp 10.0.0.0/24 any4 443")
+        with tempfile.TemporaryDirectory() as tmp:
+            svg_v = pathlib.Path(tmp) / "view.svg"
+            wallproof.render_svg(wallproof.run_diff(r_a, r_b), svg_v)
+            xml_v = svg_v.read_text(encoding="utf-8")
+        self.assertIn("View 8/14x1/1", xml_v)
+
+        # 3. _fit_summary_line never exceeds limit or chops '(truncated)' mid-word
+        from wallproof.svg import _fit_summary_line
+
+        long_prefix = "SUMMARY : v4: ~1.23e+14L/~4.56e+14T, v6: ~7.89e+50L/~9.87e+50T | CIDRs: "
+        fitted = _fit_summary_line(long_prefix, ["2001:db8:dead:beef::/64"] * 12, True, limit=100)
+        self.assertLessEqual(len(fitted), 100)
+        self.assertTrue(fitted.endswith("(truncated)"), fitted)
+
+        # 4. SARIF rules catalog is deep-copied and shadow results carry rule_index & shadowed_by_indices
+        rep_d = wallproof.run_diff([], wallproof.parse_policy("allow tcp any4 any4 443"))
+        s1 = wallproof.build_sarif("diff", "x", rep_d)
+        s1["runs"][0]["tool"]["driver"]["rules"].clear()
+        s2 = wallproof.build_sarif("diff", "x", rep_d)
+        self.assertEqual(len(s2["runs"][0]["tool"]["driver"]["rules"]), 4)
+
+        dup_sh = wallproof.run_shadow(wallproof.parse_policy("1 allow tcp any any 1\n1 drop tcp any any 1\n1 drop tcp any any 1"))
+        sarif_sh = wallproof.build_sarif("shadow", "x", dup_sh)["runs"][0]["results"]
+        self.assertEqual(len(sarif_sh), 2)
+        self.assertNotEqual(sarif_sh[0], sarif_sh[1])
+        self.assertEqual(sarif_sh[0]["properties"]["rule_index"], 1)
+        self.assertEqual(sarif_sh[1]["properties"]["rule_index"], 2)
+
+    def test_v5_p1_cli_samefile_shadow_policy_guard_api_parity_and_work_budget(self) -> None:
+        """Verify samefile hardlink collision guard, terminal IPT:POLICY guard, strict API ValueError, and work budget."""
+        from wallproof.cli import _validate_output_paths
+
+        with patch("os.path.samefile", return_value=True):
+            with self.assertRaises(ValueError):
+                _validate_output_paths(["in_a.acl"], "hardlink_alias.svg", None)
+            with self.assertRaises(ValueError):
+                _validate_output_paths(["in_a.acl"], None, "hardlink_alias.sarif")
+            with self.assertRaises(ValueError):
+                _validate_output_paths(["in_a.acl"], "out_a.svg", "out_b.sarif")
+
+        # Narrow rule renamed to IPT:INPUT:POLICY MUST still be reported as shadowed
+        q = wallproof.parse_policy("drop ip any4 any4\nallow tcp any4 any4 80")
+        q[1] = ("IPT:INPUT:POLICY", *q[1][1:])
+        self.assertEqual(len(wallproof.run_shadow(q)), 1)
+
+        # Direct Python API enforces ValueError uniformly (no TypeError/IndexError/bool coercion) and forbids ICMP ports
+        self.assertEqual(wallproof.run_diff((), [])["verdict"], "EQUIVALENT")
+        bad_calls = [
+            lambda: wallproof.run_diff([], [("a", True, 4, ((1, 2), (80, 81), (0, 1), (0, 1)))]),
+            lambda: wallproof.diff_family(123, [], False, False, 4),  # type: ignore[arg-type]
+            lambda: wallproof.diff_family([(123, True, ((6, 7), (80, 81), (0, 1), (0, 1)))], [], False, False, 4),  # type: ignore[list-item]
+            lambda: wallproof.diff_family([("r", True, None)], [], False, False, 4),  # type: ignore[list-item]
+            lambda: wallproof.diff_family([("r", True, ((1, 2), (80, 81), (0, 1), (0, 1)))], [], False, False, 4),
+            lambda: wallproof.ip_cidrs(4, ()),  # type: ignore[arg-type]
+            lambda: wallproof.ip_cidrs(4, (True, 2)),  # type: ignore[arg-type]
+            lambda: wallproof.make_rule("r", True, (6, 7), (22, 22), None, 4, None, 4),
+        ]
+        for idx, fn in enumerate(bad_calls):
+            with self.subTest(api_case=idx):
+                with self.assertRaises(ValueError):
+                    fn()
+
+        # Orthogonal 160x160 bands charge sweep_dim iterations against work_budget
+        n = 160
+        hi = 1 << 32
+        ra = [(str(i), False, ((0, 256), (0, 65536), (2 * i, 2 * i + 1), (0, hi))) for i in range(n)]
+        rb = [(str(i), False, ((0, 256), (0, 65536), (0, hi), (2 * i, 2 * i + 1))) for i in range(n)]
+        with self.assertRaises(wallproof.BudgetExceeded):
+            wallproof.diff_family(ra, rb, False, False, 4, n + 4, _work_budget=[256 * (n + 4)])
 
     def test_adversarial_parser_fuzzing_1500_mutated_inputs_never_crash_unhandled(self) -> None:
         rng = random.Random(2026)

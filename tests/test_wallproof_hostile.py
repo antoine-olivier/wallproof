@@ -31,8 +31,12 @@ def gen_mini_policy(rng, n_rules, protos=((6, 7), (17, 18))):
     for i in range(n_rules):
         allow = rng.choice([True, False])
         pr = rng.choice(protos)
-        p_lo = rng.randint(0, 7)
-        p_hi = rng.randint(p_lo, 7) + 1
+        if pr in ((6, 7), (17, 18)):
+            p_lo = rng.randint(0, 7)
+            p_hi = rng.randint(p_lo, 7) + 1
+            pt_span = (p_lo, p_hi)
+        else:
+            pt_span = (0, 65536)
         s_pref = rng.choice([29, 30, 31, 32])
         s_size = 1 << (32 - s_pref)
         s_off = rng.randrange(0, 8, s_size)
@@ -42,7 +46,7 @@ def gen_mini_policy(rng, n_rules, protos=((6, 7), (17, 18))):
         rules.append((
             f"#{i + 1}",
             allow,
-            (pr, (p_lo, p_hi), (src_base + s_off, src_base + s_off + s_size),
+            (pr, pt_span, (src_base + s_off, src_base + s_off + s_size),
              (dst_base + d_off, dst_base + d_off + d_size)),
         ))
     return rules
@@ -53,15 +57,17 @@ def brute_diff(ra, rb, def_a, def_b, protos=(6, 17)):
     dst_base = int(ipaddress.IPv4Address("172.16.0.0"))
     leaked = tight = 0
     for pr in protos:
-        for pt in range(8):
+        ports = range(8) if pr in (6, 17) else (0,)
+        weight = 1 if pr in (6, 17) else 65536
+        for pt in ports:
             for s in range(src_base, src_base + 8):
                 for d in range(dst_base, dst_base + 8):
                     da, _ = eval_linear(ra, (pr, pt, s, d), def_a)
                     db, _ = eval_linear(rb, (pr, pt, s, d), def_b)
                     if not da and db:
-                        leaked += 1
+                        leaked += weight
                     elif da and not db:
-                        tight += 1
+                        tight += weight
     return leaked, tight
 
 
@@ -326,13 +332,21 @@ class AwsJsonAndCrossVendorTests(unittest.TestCase):
 
     def test_aws_nacl_rejects_invalid_action_and_port_range(self) -> None:
         bad_act = json.dumps({"Entries": [{"RuleNumber": 100, "Protocol": "6", "RuleAction": "permit",
+                                           "Egress": False, "PortRange": {"From": 80, "To": 80},
                                            "CidrBlock": "0.0.0.0/0"}]})
         bad_pt = json.dumps({"Entries": [{"RuleNumber": 100, "Protocol": "6", "RuleAction": "allow",
-                                          "CidrBlock": "0.0.0.0/0", "PortRange": {"From": 443, "To": 80}}]})
-        no_cidr = json.dumps({"Entries": [{"RuleNumber": 100, "Protocol": "6", "RuleAction": "allow"}]})
-        for raw in (bad_act, bad_pt, no_cidr):
-            with self.assertRaises(ValueError):
+                                          "Egress": False, "CidrBlock": "0.0.0.0/0",
+                                          "PortRange": {"From": 443, "To": 80}}]})
+        no_cidr = json.dumps({"Entries": [{"RuleNumber": 100, "Protocol": "6", "RuleAction": "allow",
+                                           "Egress": False, "PortRange": {"From": 80, "To": 80}}]})
+        for raw, expected in (
+            (bad_act, "RuleAction"),
+            (bad_pt, "invalid port range"),
+            (no_cidr, "missing CidrBlock"),
+        ):
+            with self.assertRaises(ValueError) as ctx:
                 wallproof.parse_policy(raw)
+            self.assertIn(expected, str(ctx.exception))
 
     def test_aws_sg_multiple_cidrs_and_all_traffic_minus_one(self) -> None:
         sg = json.dumps({"IpPermissions": [
@@ -800,11 +814,24 @@ class VerifierHardeningAndInvariantsTests(unittest.TestCase):
         self.assertEqual((len(rules), rules[0][2]), (1, 6))
 
     def test_p2_rejects_integer_cidr_duplicate_nacl_and_icmp_port(self) -> None:
-        int_cidr = '{"Entries":[{"RuleNumber":100,"Protocol":"6","RuleAction":"allow","CidrBlock":167772160}]}'
-        dup_nacl = '{"Entries":[{"RuleNumber":100,"Protocol":"6","RuleAction":"allow","CidrBlock":"10.0.0.0/8"},{"RuleNumber":100,"Protocol":"6","RuleAction":"deny","CidrBlock":"10.0.0.0/8"}]}'
-        for raw in (int_cidr, dup_nacl, "allow icmp 10.0.0.0/24 any 8"):
-            with self.assertRaises(ValueError):
+        int_cidr = (
+            '{"Entries":[{"RuleNumber":100,"Protocol":"6","RuleAction":"allow","Egress":false,'
+            '"PortRange":{"From":80,"To":80},"CidrBlock":167772160}]}'
+        )
+        dup_nacl = (
+            '{"Entries":[{"RuleNumber":100,"Protocol":"6","RuleAction":"allow","Egress":false,'
+            '"PortRange":{"From":80,"To":80},"CidrBlock":"10.0.0.0/8"},'
+            '{"RuleNumber":100,"Protocol":"6","RuleAction":"deny","Egress":false,'
+            '"PortRange":{"From":80,"To":80},"CidrBlock":"10.0.0.0/8"}]}'
+        )
+        for raw, expected in (
+            (int_cidr, "non-empty CIDR string"),
+            (dup_nacl, "duplicate AWS NACL RuleNumber"),
+            ("allow icmp 10.0.0.0/24 any 8", "only valid for TCP/UDP"),
+        ):
+            with self.assertRaises(ValueError) as ctx:
                 wallproof.parse_policy(raw)
+            self.assertIn(expected, str(ctx.exception))
 
     def test_p2_svg_dual_stack_prioritizes_leak_and_compacts_huge_counts(self) -> None:
         ra = wallproof.parse_policy("allow tcp 10.0.0.0/24 any4 22")
