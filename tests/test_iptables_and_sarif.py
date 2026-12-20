@@ -26,20 +26,31 @@ def _assert_valid_sarif_2_1_0(tc: unittest.TestCase, doc: dict) -> None:
     driver = run["tool"]["driver"]
     tc.assertEqual(driver["name"], "wallproof")
     tc.assertIsInstance(driver["version"], str)
-    rule_ids = {r["id"] for r in driver["rules"]}
+    rules = driver["rules"]
+    rule_ids = {r["id"] for r in rules}
     tc.assertTrue({"WP001", "WP002", "WP003", "WP004"}.issubset(rule_ids))
 
     for res in run["results"]:
         tc.assertIn(res["ruleId"], rule_ids)
+        r_idx = res["ruleIndex"]
+        tc.assertIs(type(r_idx), int)
+        tc.assertGreaterEqual(r_idx, 0)
+        tc.assertLess(r_idx, len(rules))
+        tc.assertEqual(rules[r_idx]["id"], res["ruleId"])
         tc.assertIn(res["level"], {"error", "warning", "note", "none"})
         tc.assertIsInstance(res["message"]["text"], str)
         tc.assertGreater(len(res["message"]["text"]), 0)
         locs = res["locations"]
         tc.assertIsInstance(locs, list)
         tc.assertGreaterEqual(len(locs), 1)
-        uri = locs[0]["physicalLocation"]["artifactLocation"]["uri"]
+        phys = locs[0]["physicalLocation"]
+        uri = phys["artifactLocation"]["uri"]
         tc.assertIsInstance(uri, str)
         tc.assertNotIn("\\", uri, "SARIF artifact URI must use forward slashes")
+        if "region" in phys:
+            start_line = phys["region"]["startLine"]
+            tc.assertIs(type(start_line), int)
+            tc.assertGreaterEqual(start_line, 1)
 
 
 class LinuxIptablesSaveParserTests(unittest.TestCase):

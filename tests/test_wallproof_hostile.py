@@ -276,9 +276,12 @@ class CiscoIOSHostileParserTests(unittest.TestCase):
 class AwsJsonAndCrossVendorTests(unittest.TestCase):
     def test_aws_nacl_out_of_order_rule_numbers_sorted(self) -> None:
         nacl = json.dumps({"Entries": [
-            {"RuleNumber": 300, "Protocol": "6", "RuleAction": "allow", "Egress": False, "CidrBlock": "10.0.0.0/16"},
-            {"RuleNumber": 100, "Protocol": "6", "RuleAction": "deny", "Egress": False, "CidrBlock": "10.0.1.0/24"},
-            {"RuleNumber": 200, "Protocol": "6", "RuleAction": "allow", "Egress": False, "CidrBlock": "10.0.1.5/32"},
+            {"RuleNumber": 300, "Protocol": "6", "RuleAction": "allow", "Egress": False,
+             "CidrBlock": "10.0.0.0/16", "PortRange": {"From": 0, "To": 65535}},
+            {"RuleNumber": 100, "Protocol": "6", "RuleAction": "deny", "Egress": False,
+             "CidrBlock": "10.0.1.0/24", "PortRange": {"From": 0, "To": 65535}},
+            {"RuleNumber": 200, "Protocol": "6", "RuleAction": "allow", "Egress": False,
+             "CidrBlock": "10.0.1.5/32", "PortRange": {"From": 0, "To": 65535}},
         ]})
         rules = wallproof.parse_policy(nacl)
         self.assertEqual([r[0] for r in rules], ["NACL#100", "NACL#200", "NACL#300"])

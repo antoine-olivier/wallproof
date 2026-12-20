@@ -112,6 +112,31 @@ class CodeQualityAndClaimsMatrixTests(unittest.TestCase):
         missing = [name for name in cited_tests if name not in actual_tests]
         self.assertEqual(missing, [], f"Orphaned README claims pointing to non-existent tests: {missing}")
 
+        # Verify numerical headline claims in README match actual suite/mutant counts (prevent stale drift)
+        m_tests = re.search(r"\*\*(\d+)\s+deterministic tests\*\*", readme_text)
+        self.assertIsNotNone(m_tests, "README must state exact deterministic test count")
+        assert m_tests is not None
+        self.assertEqual(
+            int(m_tests.group(1)),
+            len(actual_tests),
+            f"README claims {m_tests.group(1)} tests but suite actually defines {len(actual_tests)}",
+        )
+        mut_src = (TESTS_DIR / "test_mutation_kill.py").read_text(encoding="utf-8")
+        actual_mutants = len(re.findall(r'\("M\d+_', mut_src))
+        m_muts = re.search(r"\*\*(\d+)/(\d+)\s+in-memory AST self-mutants killed", readme_text)
+        self.assertIsNotNone(m_muts, "README must state exact AST self-mutant count")
+        assert m_muts is not None
+        self.assertEqual(int(m_muts.group(1)), actual_mutants)
+        self.assertEqual(int(m_muts.group(2)), actual_mutants)
+        for section in (
+            "### 1. Empty Inputs",
+            "### 2. Malformed Inputs",
+            "### 3. Ambiguous Inputs",
+            "### 4. Huge Inputs and Fail-Closed State Budget",
+            "### 5. Non-Circular Oracles",
+        ):
+            self.assertIn(section, readme_text, f"Missing required Precision Claims Matrix section: {section}")
+
     def test_test_suite_hygiene_no_sys_path_hacks_or_multi_imports(self) -> None:
         for test_file in sorted(TESTS_DIR.glob("test_*.py")):
             text = test_file.read_text(encoding="utf-8")

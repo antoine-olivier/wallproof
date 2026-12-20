@@ -190,7 +190,13 @@ def _disable_leak_truncated_flag(fn: ast.FunctionDef) -> bool:
 
 def _mutate_active_families_miss_af0(fn: ast.FunctionDef) -> bool:
     for node in ast.walk(fn):
-        if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.NotEq):
+        if (
+            isinstance(node, ast.Compare)
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], ast.NotEq)
+            and isinstance(node.comparators[0], ast.Constant)
+            and node.comparators[0].value == 4
+        ):
             node.ops[0] = ast.Eq()
             node.comparators[0] = ast.Constant(value=6)
             return True
@@ -393,6 +399,30 @@ def _break_svg_egress_axis(fn: ast.FunctionDef) -> bool:
     return False
 
 
+def _disable_active_families_default_check(fn: ast.FunctionDef) -> bool:
+    """Disable `def_a != def_b` check in `_active_families` so IPv6 is skipped on asymmetric defaults."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) and len(node.values) == 2:
+            node.values[1] = ast.Constant(value=False)
+            return True
+    return False
+
+
+def _disable_strict_line_sep_check(fn: ast.FunctionDef) -> bool:
+    """Disable forbidden Unicode/control line-separator check in `split_strict_lines`."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.For) and isinstance(node.iter, ast.Name) and node.iter.id == "_FORBIDDEN_LINE_SEPS":
+            node.body = [ast.Pass()]
+            return True
+    return False
+
+
+def _disable_cli_output_collision(fn: ast.FunctionDef) -> bool:
+    """Disable CLI input/output path collision check in `_validate_output_paths`."""
+    fn.body = [ast.Pass()]
+    return True
+
+
 def _invert_cli_diff_exit_code(fn: ast.FunctionDef) -> bool:
     for node in ast.walk(fn):
         if isinstance(node, ast.Assign):
@@ -583,6 +613,18 @@ class SelfMutationKillRateTests(unittest.TestCase):
              _disable_cli_chain_requires_iptables,
              "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
              "test_audit_p1_egress_dst_cidrs_svg_leak_priority_lf_and_cli_flags"),
+            ("M36_analysis_default_ipv6", mod_analysis, "analysis.py", "_active_families",
+             _disable_active_families_default_check,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_v4_p0_asymmetric_defaults_ipv6_transitivity_and_strict_line_separators"),
+            ("M37_models_line_seps", mod_models, "models.py", "split_strict_lines",
+             _disable_strict_line_sep_check,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_v4_p0_asymmetric_defaults_ipv6_transitivity_and_strict_line_separators"),
+            ("M38_cli_output_collision", mod_cli, "cli.py", "_validate_output_paths",
+             _disable_cli_output_collision,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_v4_p1_svg_overlap_cells_truncation_xml_and_cli_collision_json"),
         ]
 
         covered_modules = {filename for _, _, filename, _, _, _, _, _ in mutants}
