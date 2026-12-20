@@ -9,6 +9,7 @@ from .models import (
     OptSpan,
     Rule,
     Span,
+    _IptPolicyId,
     require_strict_bool,
     split_strict_lines,
     validate_policy_text,
@@ -44,7 +45,8 @@ _IPT_REJECT_V6: frozenset[str] = frozenset({
     "port-unreach",
 })
 _IPT_REJECT_TCP: frozenset[str] = frozenset({"tcp-reset"})
-_IPT_BANNER_RE = re.compile(r"^#\s*Generated\s+by\s+(iptables|ip6tables)-save\b", re.IGNORECASE)
+_IPT_RESERVED_TARGETS: frozenset[str] = frozenset({"ACCEPT", "DROP", "REJECT", "RETURN", "QUEUE"})
+_IPT_BANNER_RE = re.compile(r"^#[ \t]*Generated[ \t]+by[ \t]+(iptables|ip6tables)-save(?:[ \t]|$)", re.IGNORECASE)
 
 
 def _tokenize_iptables_line(raw: str, lineno: int) -> list[tuple[str, bool]]:
@@ -396,7 +398,13 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
             if any(quoted):
                 raise ValueError(f"line {lineno}: iptables chain policy declaration cannot contain quoted tokens")
             chain_name = head[1:]
-            if not chain_name or chain_name.startswith("-") or len(tokens) < 2 or len(tokens) > 3:
+            if (
+                not chain_name
+                or chain_name.startswith("-")
+                or chain_name in _IPT_RESERVED_TARGETS
+                or len(tokens) < 2
+                or len(tokens) > 3
+            ):
                 raise ValueError(f"line {lineno}: malformed iptables chain declaration")
             pol = tokens[1]
             if len(tokens) == 3:
@@ -485,6 +493,8 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
         rules = [(rid, allow, table_af, box) for rid, allow, _af, box in rules]
 
     if target_policy is not None:
-        rules.append((f"IPT:{target_chain}:POLICY", target_policy, table_af, ((0, 256), (0, 65536), None, None)))
+        rules.append(
+            (_IptPolicyId(f"IPT:{target_chain}:POLICY"), target_policy, table_af, ((0, 256), (0, 65536), None, None))
+        )
 
     return rules

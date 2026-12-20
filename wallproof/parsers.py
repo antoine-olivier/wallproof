@@ -148,6 +148,8 @@ def port_span(lo: int, hi: int) -> Span:
 
 def parse_proto(token: Any, allow_minus_one: bool = False, aws_mode: bool = False) -> Span:
     """Parse a protocol name or canonical numeric ID (0..255, no leading zeros) into a span."""
+    require_strict_bool(allow_minus_one, "allow_minus_one")
+    require_strict_bool(aws_mode, "aws_mode")
     if isinstance(token, bool) or not isinstance(token, (str, int)):
         raise ValueError(f"invalid protocol: {token!r}")
     if isinstance(token, str) and not token.isascii():
@@ -192,35 +194,42 @@ def parse_port(tokens: list[str], cisco_only: bool = False, proto: Span | None =
     require_strict_bool(cisco_only, "cisco_only")
     if not isinstance(tokens, (list, tuple)) or any(not isinstance(tok, str) for tok in tokens):
         raise ValueError(f"expected sequence of port strings, got {tokens!r}")
+    if proto is not None:
+        if (
+            type(proto) is not tuple
+            or len(proto) != 2
+            or type(proto[0]) is not int
+            or type(proto[1]) is not int
+            or not 0 <= proto[0] < proto[1] <= 256
+        ):
+            raise ValueError(f"invalid protocol span: {proto!r}")
     if not tokens:
         return (0, 65536)
-    if [tok.lower() for tok in tokens] == ["any"]:
+    if len(tokens) == 1 and tokens[0].isascii() and tokens[0].lower() == "any":
         if cisco_only:
             raise ValueError("Cisco IOS rules do not accept trailing 'any' port tokens")
         return (0, 65536)
-    if proto is not None and (
-        type(proto) is not tuple
-        or len(proto) != 2
-        or type(proto[0]) is not int
-        or type(proto[1]) is not int
-        or proto not in L4_PORT_SPANS
-    ):
+    if proto is not None and proto not in L4_PORT_SPANS:
         raise ValueError("destination ports are only valid for TCP/UDP")
 
-    op = tokens[0].lower()
+    raw_first = tokens[0]
     rest = tokens[1:]
 
     if not rest:
         if cisco_only:
-            raise ValueError(f"Cisco IOS port clause requires eq/gt/lt/range, got '{tokens[0]}'")
-        if op in PORTS:
-            val = _port_number(op, proto=proto)
-            return port_span(val, val)
-        if "-" in op:
-            lo_tok, hi_tok = op.split("-", 1)
+            raise ValueError(f"Cisco IOS port clause requires eq/gt/lt/range, got '{raw_first}'")
+        if "-" in raw_first:
+            lo_tok, hi_tok = raw_first.split("-", 1)
+            if lo_tok.isascii() and hi_tok.isascii() and raw_first.lower() in PORTS:
+                val = _port_number(raw_first, proto=proto)
+                return port_span(val, val)
             return port_span(_port_number(lo_tok, proto=proto), _port_number(hi_tok, proto=proto))
-        val = _port_number(op, proto=proto)
+        val = _port_number(raw_first, proto=proto)
         return port_span(val, val)
+
+    if not raw_first.isascii():
+        raise ValueError(f"invalid non-ASCII port operator: {raw_first!r}")
+    op = raw_first.lower()
 
     if len(rest) == 1 and op in {"eq", "gt", "lt"}:
         val = _port_number(rest[0], proto=proto)
@@ -609,6 +618,33 @@ def _validate_aws_metadata(doc: dict[str, Any], is_nacl: bool) -> None:
                 raise ValueError("AWS NACL Associations entry fields must be strings")
 
 
+_AWS_FORBIDDEN_META_KEYS: frozenset[str] = frozenset({
+    "NetworkAcls",
+    "SecurityGroups",
+    "Entries",
+    "IpPermissions",
+    "IpPermissionsEgress",
+})
+
+
+def _validate_response_metadata(meta: Any) -> None:
+    """Reject nested pagination tokens or smuggled AWS policy keys inside ResponseMetadata."""
+    if not isinstance(meta, dict):
+        raise ValueError("AWS ResponseMetadata must be a JSON object")
+    stack: list[Any] = [meta]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if cur.get("NextToken") not in (None, ""):
+                raise ValueError("truncated AWS paginated export (NextToken present in ResponseMetadata)")
+            bad = sorted(_AWS_FORBIDDEN_META_KEYS & cur.keys())
+            if bad:
+                raise ValueError(f"ambiguous AWS ResponseMetadata containing policy key(s): {', '.join(bad)}")
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
 def parse_aws_json(doc: Any, egress: bool = False) -> list[Rule]:
     """Parse single-object AWS Network ACL or Security Group JSON; fail closed on malformed input."""
     eg = require_strict_bool(egress, "egress")
@@ -628,8 +664,8 @@ def parse_aws_json(doc: Any, egress: bool = False) -> list[Rule]:
                     raise ValueError(
                         f"ambiguous JSON mixing '{wrapper_kind}' wrapper with key(s): {', '.join(extra_top)}"
                     )
-                if "ResponseMetadata" in doc and not isinstance(doc["ResponseMetadata"], dict):
-                    raise ValueError("AWS ResponseMetadata must be a JSON object")
+                if "ResponseMetadata" in doc:
+                    _validate_response_metadata(doc["ResponseMetadata"])
                 wrapped = doc[wrapper_kind]
                 if not isinstance(wrapped, list) or len(wrapped) != 1:
                     raise ValueError(f"{wrapper_kind} wrapper must contain exactly 1 object")
@@ -762,25 +798,25 @@ def _validate_cisco_id(token: str, lineno: int, label: str) -> int:
     return val
 
 
-def _is_cisco_remark_line(raw: str, lineno: int) -> bool:
-    """Return True for valid Cisco remark lines before inline-comment stripping; reject bad IDs."""
+def _parse_cisco_remark_line(raw: str, lineno: int) -> tuple[bool, str | None]:
+    """Return `(True, numbered_acl_id)` for Cisco remark lines before comment stripping; reject bad IDs."""
     raw_tokens = split_ascii_tokens(raw)
     if not raw_tokens:
-        return False
+        return False, None
     rl = [tok.lower() for tok in raw_tokens]
     if rl[0] == "remark":
-        return True
+        return True, None
     if len(raw_tokens) >= 2 and rl[1] == "remark":
         _validate_cisco_id(raw_tokens[0], lineno, "sequence number")
-        return True
+        return True, None
     if rl[0] == "access-list" and len(raw_tokens) >= 3:
         remark_pos = 3 if len(raw_tokens) >= 4 and rl[2] == "extended" else 2
         if rl[remark_pos] == "remark":
             acl_num = _validate_cisco_id(raw_tokens[1], lineno, "numbered access-list ID")
             if not (100 <= acl_num <= 199 or 2000 <= acl_num <= 2699):
                 raise ValueError(f"line {lineno}: standard Cisco ACL {acl_num} is not supported (extended only)")
-            return True
-    return False
+            return True, raw_tokens[1]
+    return False, None
 
 
 def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> list[Rule]:
@@ -827,7 +863,18 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
         lead = raw.lstrip(" \t")
         if not lead or lead[0] in {"#", "!"}:
             continue
-        if _is_cisco_remark_line(raw, lineno):
+        is_remark, remark_acl_id = _parse_cisco_remark_line(raw, lineno)
+        if is_remark:
+            if remark_acl_id is not None:
+                if seen_named_afs or has_bare_rules:
+                    raise ValueError(
+                        f"line {lineno}: cannot mix named or bare rules with numbered Cisco access-lists"
+                    )
+                if numbered_acl_id is not None and numbered_acl_id != remark_acl_id:
+                    raise ValueError(
+                        f"line {lineno}: multiple numbered Cisco access-lists ({numbered_acl_id} vs {remark_acl_id})"
+                    )
+                numbered_acl_id = remark_acl_id
             continue
         stripped = _strip_inline_comment(raw, lineno)
         tokens = split_ascii_tokens(stripped)
