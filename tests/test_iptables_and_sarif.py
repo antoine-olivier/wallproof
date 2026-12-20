@@ -47,19 +47,22 @@ def _assert_valid_sarif_2_1_0(tc: unittest.TestCase, doc: dict) -> None:
         tc.assertLess(r_idx, len(rules))
         tc.assertEqual(rules[r_idx]["id"], res["ruleId"])
         tc.assertIn(res["level"], {"error", "warning", "note", "none"})
+        if "kind" in res:
+            tc.assertIn(res["kind"], {"notApplicable", "pass", "fail", "review", "open", "informational"})
         tc.assertIsInstance(res["message"]["text"], str)
         tc.assertGreater(len(res["message"]["text"]), 0)
         locs = res["locations"]
         tc.assertIsInstance(locs, list)
         tc.assertGreaterEqual(len(locs), 1)
-        phys = locs[0]["physicalLocation"]
-        uri = phys["artifactLocation"]["uri"]
-        tc.assertIsInstance(uri, str)
-        tc.assertNotIn("\\", uri, "SARIF artifact URI must use forward slashes")
-        if "region" in phys:
-            start_line = phys["region"]["startLine"]
-            tc.assertIs(type(start_line), int)
-            tc.assertGreaterEqual(start_line, 1)
+        for loc in locs:
+            phys = loc["physicalLocation"]
+            uri = phys["artifactLocation"]["uri"]
+            tc.assertIsInstance(uri, str)
+            tc.assertNotIn("\\", uri, "SARIF artifact URI must use forward slashes")
+            if "region" in phys:
+                start_line = phys["region"]["startLine"]
+                tc.assertIs(type(start_line), int)
+                tc.assertGreaterEqual(start_line, 1)
 
 
 class LinuxIptablesSaveParserTests(unittest.TestCase):

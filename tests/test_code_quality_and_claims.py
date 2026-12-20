@@ -146,14 +146,14 @@ class CodeQualityAndClaimsMatrixTests(unittest.TestCase):
                             return sub.args[0].value
             raise AssertionError(f"range(N) loop not found in {filename}:{method_name}")
 
-        actual_worlds = (
-            _first_range_arg("test_wallproof_hostile.py", "test_oracle_200_random_miniworlds_default_deny")
-            + _first_range_arg("test_wallproof_hostile.py", "test_oracle_60_random_miniworlds_default_allow")
-            + _first_range_arg("test_wallproof_hostile.py", "test_oracle_40_random_miniworlds_asymmetric_defaults")
-            + _first_range_arg("test_wallproof_hostile.py", "test_oracle_any_proto_and_icmp_miniworld")
-            + _first_range_arg("test_wallproof_hostile.py", "test_verify_differential_oracle_20_random_worlds")
-            + _first_range_arg("test_differential_oracle.py", "test_100_random_miniworlds_exact_diff_and_shadow")
-        )
+        w_200 = _first_range_arg("test_wallproof_hostile.py", "test_oracle_200_random_miniworlds_default_deny")
+        w_60 = _first_range_arg("test_wallproof_hostile.py", "test_oracle_60_random_miniworlds_default_allow")
+        w_40 = _first_range_arg("test_wallproof_hostile.py", "test_oracle_40_random_miniworlds_asymmetric_defaults")
+        w_25 = _first_range_arg("test_wallproof_hostile.py", "test_oracle_any_proto_and_icmp_miniworld")
+        w_20 = _first_range_arg("test_wallproof_hostile.py", "test_verify_differential_oracle_20_random_worlds")
+        w_100 = _first_range_arg("test_differential_oracle.py", "test_100_random_miniworlds_exact_diff_and_shadow")
+        actual_worlds = w_200 + w_60 + w_40 + w_25 + w_20 + w_100
+        actual_packets_floor = (w_200 + w_60 + w_40) * 1024 + w_25 * 1088 + w_100 * 8192
         actual_alg = _first_range_arg(
             "test_precision_hostile.py", "test_metamorphic_algebraic_laws_200_seeded_random_policies"
         )
@@ -164,10 +164,17 @@ class CodeQualityAndClaimsMatrixTests(unittest.TestCase):
         self.assertIsNotNone(m_worlds)
         assert m_worlds is not None
         self.assertEqual(int(m_worlds.group(1)), actual_worlds)
-        m_alg = re.search(r"\*\*(\d+)\s+seeded random dual-stack policies\*\*", readme_text)
+        m_pkts = re.search(r"over\s+(\d+(?:\.\d+)?)\s+million\s+concrete\s+packets", readme_text)
+        self.assertIsNotNone(m_pkts, "README must state exact brute-force packet count in millions")
+        assert m_pkts is not None
+        claimed_pkts = int(round(float(m_pkts.group(1)) * 1_000_000))
+        self.assertLessEqual(claimed_pkts, actual_packets_floor)
+        self.assertGreaterEqual(claimed_pkts, actual_packets_floor - 50_000)
+        m_alg = re.search(r"\*\*(\d+)\s+seeded algebraic trials\*\*\s+across\s+(\d+)\s+generated policies", readme_text)
         self.assertIsNotNone(m_alg)
         assert m_alg is not None
         self.assertEqual(int(m_alg.group(1)), actual_alg)
+        self.assertEqual(int(m_alg.group(2)), actual_alg * 2)
         m_fuzz = re.search(r"\*\*([\d,]+)\s+mutated hostile inputs\*\*", readme_text)
         self.assertIsNotNone(m_fuzz)
         assert m_fuzz is not None

@@ -1,7 +1,7 @@
 """Deterministic in-memory AST self-mutation testing suite (100% real-suite kill-rate gate).
 
 Verifies non-circular fault detection across wallproof's REAL test suite (zero private helpers):
-46 surgical semantic bugs are injected across ALL 8 production modules in memory (zero files
+48 surgical semantic bugs are injected across ALL 8 production modules in memory (zero files
 touched on disk), and every single mutant must be KILLED by real `unittest.TestCase` methods
 dynamically loaded from the main test suite (0 surviving mutants allowed).
 """
@@ -506,6 +506,32 @@ def _disable_cli_win_trailing_dot_strip(fn: ast.FunctionDef) -> bool:
     return False
 
 
+def _disable_ipt_non_comment_quote_guard(fn: ast.FunctionDef) -> bool:
+    """Disable per-token non---comment quote rejection loop on -A rules inside `parse_iptables_save`."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.For) and isinstance(node.iter, ast.Call):
+            if isinstance(node.iter.func, ast.Name) and node.iter.func.id == "enumerate":
+                if node.iter.args and isinstance(node.iter.args[0], ast.Name) and node.iter.args[0].id == "quoted":
+                    node.body = [ast.Pass()]
+                    return True
+    return False
+
+
+def _break_svg_disambig_suffix_strip(fn: ast.FunctionDef) -> bool:
+    """Break suffix stripping in `_disambiguate_labels` so `bases.append(raw)` re-introduces `/128/128`."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "append":
+            if (
+                isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "bases"
+                and len(node.args) == 1
+                and isinstance(node.args[0], ast.Subscript)
+            ):
+                node.args[0] = ast.Name(id="raw", ctx=ast.Load())
+                return True
+    return False
+
+
 def _invert_cli_diff_exit_code(fn: ast.FunctionDef) -> bool:
     for node in ast.walk(fn):
         if isinstance(node, ast.Assign):
@@ -535,7 +561,7 @@ def _disable_cli_chain_requires_iptables(fn: ast.FunctionDef) -> bool:
 
 class SelfMutationKillRateTests(unittest.TestCase):
     def test_surgical_ast_mutants_across_all_8_modules_killed_by_real_suite(self) -> None:
-        """Verify 46/46 injected semantic bugs across ALL 8 production modules are killed by real tests."""
+        """Verify 48/48 injected semantic bugs across ALL 8 production modules are killed by real tests."""
         mutants: list[
             tuple[
                 str,
@@ -740,6 +766,14 @@ class SelfMutationKillRateTests(unittest.TestCase):
              _disable_cli_win_trailing_dot_strip,
              "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
              "test_v6_p1_aws_strict_keys_svg_tight_maybe_disambig_and_cli_win_norm"),
+            ("M47_ipt_non_comment_q", mod_iptables, "iptables.py", "parse_iptables_save",
+             _disable_ipt_non_comment_quote_guard,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_v7_p1_iptables_quoted_tokens_ordering_and_icmp_af0_rejected"),
+            ("M48_svg_double_suffix", mod_svg, "svg.py", "_disambiguate_labels",
+             _break_svg_disambig_suffix_strip,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_v7_p1_svg_disambig_no_double_suffix_cols_sarif_deepcopy_aws_dyn_and_cli_win"),
         ]
 
         covered_modules = {filename for _, _, filename, _, _, _, _, _ in mutants}

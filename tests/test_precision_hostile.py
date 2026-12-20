@@ -1984,10 +1984,181 @@ class AlgebraicAndPropertyFuzzingTests(unittest.TestCase):
         self.assertEqual(len(res_list), 2)
         self.assertIsNot(res_list[0]["locations"], res_list[1]["locations"])
 
+    def test_v7_p1_iptables_quoted_tokens_ordering_and_icmp_af0_rejected(self) -> None:
+        # IPT-01 / Neon P1-2: quoted directives, targets, flags, or counters must fail closed everywhere
+        bad_ipt = [
+            '*filter\n:INPUT DROP\n[1:2] "-A" INPUT -j ACCEPT\nCOMMIT\n',
+            '*filter\n:INPUT "DROP"\n-A INPUT -j ACCEPT\nCOMMIT\n',
+            '*filter\n:INPUT DROP "[0:0]"\n-A INPUT -j ACCEPT\nCOMMIT\n',
+            '*filter\n:INPUT DROP\n-A INPUT -p tcp "--dport" 80 -j ACCEPT\nCOMMIT\n',
+            '*filter\n:INPUT DROP\n-A INPUT -m comment "--comment" "ok" -j ACCEPT\nCOMMIT\n',
+            '*filter\n:INPUT DROP\n-A INPUT -p tcp --dport "443" -j ACCEPT\nCOMMIT\n',
+            # Neon P2-4: --dport / --dports before -p tcp/udp must fail closed
+            '*filter\n:INPUT DROP\n-A INPUT --dport 443 -p tcp -j ACCEPT\nCOMMIT\n',
+            '*filter\n:INPUT DROP\n-A INPUT -m multiport --dports 80,443 -p tcp -j ACCEPT\nCOMMIT\n',
+        ]
+        for idx, raw in enumerate(bad_ipt):
+            with self.subTest(ipt_v7=idx):
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy(raw)
+                with self.assertRaises(ValueError):
+                    wallproof.parse_iptables_save(raw)
+
+        # Valid counter + quoted --comment value still parses cleanly
+        ok_ipt = '*filter\n:INPUT DROP [0:0]\n[1:2] -A INPUT -p tcp --dport 443 -m comment --comment "web ok" -j ACCEPT\nCOMMIT\n'
+        self.assertEqual(len(wallproof.parse_policy(ok_ipt)), 2)
+
+        # Neon P1-3 / Astra API-05: af=0 with ICMPv4 (1) or ICMPv6 (58) fails uniformly across ALL APIs
+        bad_icmp_v4 = [("x", True, 0, ((1, 2), (0, 65536), None, None))]
+        bad_icmp_v6 = [("x", True, 0, ((58, 59), (0, 65536), None, None))]
+        for bad_rules in (bad_icmp_v4, bad_icmp_v6):
+            for fn in (
+                lambda r=bad_rules: wallproof.validate_raw_rules(r),
+                lambda r=bad_rules: wallproof.run_diff(r, []),
+                lambda r=bad_rules: wallproof.run_verify(r, wallproof.parse_policy("deny tcp any4 any4 eq 80")),
+                lambda r=bad_rules: wallproof.run_shadow(r),
+            ):
+                with self.assertRaises(ValueError):
+                    fn()
+
+        # Astra API-01..API-04: direct public API parity (make_rule, parse_port, fmt_witness, sweep_events)
+        fam_one = wallproof.family_rules(wallproof.parse_policy("allow tcp any4 any4 80"), 4)
+        fam_two = wallproof.family_rules(wallproof.parse_policy("allow tcp any4 any4 80\ndeny tcp any4 any4 80"), 4)
+        bad_api_v7 = [
+            lambda: wallproof.make_rule(" ", True, (6, 7), (80, 81), None, 4, None, 4),
+            lambda: wallproof.make_rule(chr(0xD800), True, (6, 7), (80, 81), None, 4, None, 4),
+            lambda: wallproof.parse_port(["eq", "https"], True, (1, 2)),
+            lambda: wallproof.parse_port(["443"], False, (0, 256)),
+            lambda: wallproof.fmt_witness((6, 80, 0, 0, -1, 0), 4, fam_one, fam_one, False, False),
+            lambda: wallproof.fmt_witness((6, 80, 0, 0, 1, 1), 4, fam_two, fam_two, False, False),
+            lambda: wallproof.fmt_witness(None, 4, None, [], False, False),  # type: ignore[arg-type]
+            lambda: wallproof.sweep_events(0, 10, [(0, 1.5)], 1),  # type: ignore[list-item]
+            lambda: wallproof.sweep_events(0, 1, [(0, 1)], 2),
+            lambda: wallproof.sweep_events(5, 5, [(0, 10)], 1),
+            lambda: wallproof.sweep_events(0, 10, [(0, 10)], -1),
+        ]
+        for idx, fn in enumerate(bad_api_v7):
+            with self.subTest(api_v7=idx):
+                with self.assertRaises(ValueError):
+                    fn()
+
+    def test_v7_p1_svg_disambig_no_double_suffix_cols_sarif_deepcopy_aws_dyn_and_cli_win(self) -> None:
+        import xml.etree.ElementTree as ET
+        from tests.test_iptables_and_sarif import _assert_valid_sarif_2_1_0
+        from wallproof.cli import _canonical_path_key
+        from wallproof.svg import _disambiguate_labels
+
+        # Neon P1-1: _disambiguate_labels never duplicates /128 suffix on colliding 32-char IPv6 CIDRs
+        raw_v6 = [
+            "2001:db8:111:a:bbbb:cccc:ddd/128",
+            "2001:db8:111:b:bbbb:cccc:ddd/128",
+        ]
+        dis_v6 = _disambiguate_labels(raw_v6, 28)
+        self.assertEqual(len(set(dis_v6)), 2)
+        for lbl in dis_v6:
+            self.assertLessEqual(len(lbl), 28)
+            self.assertNotIn("/128/128", lbl)
+            self.assertEqual(lbl.count("/128"), 1)
+
+        # Astra SVG-01: 3 distinct IPv6 hosts differing at two positions produce 3 distinct row labels
+        pol_3v6 = wallproof.parse_policy(
+            "\n".join(
+                f"allow tcp aaaa:bbbb:cc{a}c:dddd:eeee:ffff:{b}111:2222 any {p}"
+                for a, b, p in [("a", 1, 80), ("a", 2, 81), ("b", 1, 82)]
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p_3v6 = pathlib.Path(tmp) / "three_v6.svg"
+            wallproof.render_svg(wallproof.run_diff([], pol_3v6), p_3v6)
+            root_3 = ET.fromstring(p_3v6.read_text(encoding="utf-8"))
+        row_lbls = [el.text for el in root_3.iter() if el.tag.endswith("text") and el.get("x") == "24"][-3:]
+        self.assertEqual(len(set(row_lbls)), 3, f"Expected 3 distinct IPv6 row labels, got {row_lbls}")
+
+        # Astra SVG-02 / Neon P2-2: dual-stack colliding TCP port range column headers render distinct labels
+        pol_cols = wallproof.parse_policy("allow tcp any4 any4 10000-20001\nallow tcp any6 any6 10000-20011")
+        with tempfile.TemporaryDirectory() as tmp:
+            p_cols = pathlib.Path(tmp) / "cols.svg"
+            wallproof.render_svg(wallproof.run_diff([], pol_cols), p_cols)
+            root_c = ET.fromstring(p_cols.read_text(encoding="utf-8"))
+        col_lbls = [
+            el.text for el in root_c.iter()
+            if el.tag.endswith("text") and el.get("text-anchor") == "middle" and el.get("y") == "92"
+        ]
+        self.assertEqual(len(col_lbls), 2)
+        self.assertEqual(len(set(col_lbls)), 2, f"Expected 2 distinct column labels, got {col_lbls}")
+
+        # Astra SAR-01: build_sarif deep-copies nested properties so source report mutation cannot corrupt it
+        rep = wallproof.run_diff([], wallproof.parse_policy("allow tcp any4 any4 80"))
+        sarif_doc = wallproof.build_sarif("diff", "x.acl", rep)
+        rep["families"][0]["leak_info"].clear()
+        rep["families"][0]["leaked_cidrs"].clear()
+        res0 = sarif_doc["runs"][0]["results"][0]
+        self.assertEqual(res0["properties"]["witness"]["packet"], "0.0.0.0 -> 0.0.0.0:80/tcp")
+        self.assertTrue(res0["properties"]["leaked_cidrs"])
+
+        # Astra QA-01: SARIF validator inspects ALL locations and rejects invalid kind values
+        bad_sarif_loc = wallproof.build_sarif("diff", "x.acl", wallproof.run_diff([], wallproof.parse_policy("permit ip any any")))
+        bad_sarif_loc["runs"][0]["results"][0]["locations"].append(
+            {"physicalLocation": {"artifactLocation": {"uri": "x.acl"}, "region": {"startLine": 0}}}
+        )
+        with self.assertRaises(AssertionError):
+            _assert_valid_sarif_2_1_0(self, bad_sarif_loc)
+        bad_sarif_kind = wallproof.build_sarif("diff", "x.acl", wallproof.run_diff([], wallproof.parse_policy("permit ip any any")))
+        bad_sarif_kind["runs"][0]["results"][0]["kind"] = "INVALID"
+        with self.assertRaises(AssertionError):
+            _assert_valid_sarif_2_1_0(self, bad_sarif_kind)
+
+        # Astra AWS-01: malformed elements in inactive SG dynamic refs rejected; valid inactive refs accepted
+        for bad_dyn in (
+            {"PrefixListIds": [None]},
+            {"PrefixListIds": [42]},
+            {"PrefixListIds": [{}]},
+            {"PrefixListIds": [{"Unknown": "x"}]},
+            {"PrefixListIds": [{"PrefixListId": ""}]},
+            {"UserIdGroupPairs": [{}]},
+            {"UserIdGroupPairs": [{"GroupId": 123}]},
+        ):
+            doc_bad = {"IpPermissions": [], "IpPermissionsEgress": [{"IpProtocol": "-1", **bad_dyn}]}
+            with self.assertRaises(ValueError):
+                wallproof.parse_aws_json(doc_bad)
+        doc_ok = {
+            "IpPermissions": [],
+            "IpPermissionsEgress": [{
+                "IpProtocol": "-1",
+                "PrefixListIds": [{"PrefixListId": "pl-12345", "Description": "s3"}],
+                "UserIdGroupPairs": [{"GroupId": "sg-12345", "Description": "app"}],
+            }],
+        }
+        self.assertEqual(wallproof.parse_aws_json(doc_ok), [])
+
+        # Astra IOS-01, IOS-02, Neon P2-4: uniform Cisco grammar, leading-zero named IDs, no permit all/any
+        for bad_cisco in (
+            "10 deny tcp any4 any4 any\n20 permit tcp any4 any4 eq 443",
+            "ip access-list extended 0101\npermit ip any any",
+            "ip access-list extended 50\npermit ip any any",
+            "ipv6 access-list 0101\npermit ipv6 any any",
+            "ip access-list extended EDGE\n10 permit all any any",
+            "ip access-list extended EDGE\n10 permit any any any",
+        ):
+            with self.subTest(bad_cisco=bad_cisco):
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy(bad_cisco)
+
+        # Neon P2-3: Windows extended-length \\?\ and \\?\UNC\ prefixes normalize identically
+        with patch("wallproof.cli.os.name", "nt"), patch("wallproof.cli.os.path.realpath", side_effect=lambda p: p):
+            self.assertEqual(
+                _canonical_path_key(r"\\?\C:\tmp\map.svg"),
+                _canonical_path_key(r"C:\tmp\map.svg"),
+            )
+            self.assertEqual(
+                _canonical_path_key(r"\\?\UNC\srv\share\map.svg"),
+                _canonical_path_key(r"\\srv\share\map.svg"),
+            )
+
     def test_adversarial_parser_fuzzing_1500_mutated_inputs_never_crash_unhandled(self) -> None:
         rng = random.Random(2026)
         seeds = [
-            '{"Entries":[{"RuleNumber":100,"Protocol":"6","RuleAction":"allow","CidrBlock":"10.0.0.0/8","PortRange":{"From":80,"To":443}}]}',
+            '{"Entries":[{"RuleNumber":100,"Protocol":"6","RuleAction":"allow","Egress":false,"CidrBlock":"10.0.0.0/8","PortRange":{"From":80,"To":443}}]}',
             '{"IpPermissions":[{"IpProtocol":"tcp","FromPort":22,"ToPort":22,"IpRanges":[{"CidrIp":"10.0.0.0/8"}]}]}',
             "10 permit tcp 10.0.0.0 0.0.0.255 172.16.0.0 0.0.255.255 range 80 443 log",
             "allow udp 2001:db8::/32 any6 53",
