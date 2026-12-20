@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, precision]
   pull_request:
     branches: [main]
 
@@ -23,8 +23,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Run 96-test suite (Sprint budget + oracles + hostile suite)
+      - name: Run full Precision test suite (oracles + hostile + fuzz + claims matrix)
         run: python -m unittest discover -s tests -v
-      - name: Verify offline CLI demo, cross-vendor diff, verify, and byte-identical SVG
+      - name: Verify offline CLI, module entrypoint, cross-vendor diff, verify, and byte-identical SVG
         run: |
-          python -c "import pathlib, subprocess, sys; p = subprocess.run([sys.executable, 'wallproof.py', 'demo', '--svg', 'demo_diff_map.svg']); assert p.returncode == 1; assert pathlib.Path('demo_diff_map.svg').read_text('utf-8') == pathlib.Path('docs/demo_diff_map.svg').read_text('utf-8'); assert subprocess.run([sys.executable, 'wallproof.py', 'diff', 'fixtures/demo_aws_sg.json', 'fixtures/demo_cisco_equiv_sg.txt']).returncode == 0; assert subprocess.run([sys.executable, 'wallproof.py', 'verify', 'fixtures/demo_cisco_old.txt', 'fixtures/demo_invariants.txt']).returncode == 0; print('CLI & SVG reproducibility verified')"
+          python -c "import pathlib, subprocess, sys; p = subprocess.run([sys.executable, 'wallproof.py', 'demo', '--svg', 'demo_diff_map.svg']); assert p.returncode == 1; assert pathlib.Path('demo_diff_map.svg').read_text('utf-8') == pathlib.Path('docs/demo_diff_map.svg').read_text('utf-8'); assert subprocess.run([sys.executable, '-m', 'wallproof', 'diff', 'fixtures/demo_aws_sg.json', 'fixtures/demo_cisco_equiv_sg.txt']).returncode == 0; assert subprocess.run([sys.executable, 'wallproof.py', 'verify', 'fixtures/demo_cisco_old.txt', 'fixtures/demo_invariants.txt']).returncode == 0; print('CLI, module & SVG reproducibility verified')"
