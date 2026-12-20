@@ -132,9 +132,13 @@ def _read_policy_text(path: str) -> str:
 
 
 def _canonical_path_key(path: str) -> str:
-    """Canonicalize a path for collision checks, including Windows trailing dot/space stripping."""
+    """Canonicalize a path for collision checks, including Windows extended prefixes and trailing dots."""
     real = os.path.realpath(path)
     if os.name == "nt":
+        if real.upper().startswith("\\\\?\\UNC\\"):
+            real = "\\\\" + real[8:]
+        elif real.startswith("\\\\?\\"):
+            real = real[4:]
         drive, tail = os.path.splitdrive(real)
         parts = tail.replace("/", "\\").split("\\")
         cleaned = [part.rstrip(". ") if part not in {"", ".", ".."} else part for part in parts]

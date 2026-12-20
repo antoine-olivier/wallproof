@@ -146,13 +146,13 @@ def build_sarif(
                         )
                     },
                     "locations": _artifact_location(target_file, line_no),
-                    "properties": {
+                    "properties": copy.deepcopy({
                         "af": af,
                         "leaked_packets": str(fam["leaked"]),
                         "witness": info,
                         "leaked_cidrs": fam["leaked_cidrs"],
                         "leaked_cidrs_truncated": bool(fam.get("leaked_cidrs_truncated", False)),
-                    },
+                    }),
                 })
             if fam["tightened"] > 0 and fam["tight_info"]:
                 info = fam["tight_info"]
@@ -168,13 +168,13 @@ def build_sarif(
                         )
                     },
                     "locations": _artifact_location(target_file, line_no),
-                    "properties": {
+                    "properties": copy.deepcopy({
                         "af": af,
                         "tightened_packets": str(fam["tightened"]),
                         "witness": info,
                         "tight_cidrs": fam["tight_cidrs"],
                         "tight_cidrs_truncated": bool(fam.get("tight_cidrs_truncated", False)),
-                    },
+                    }),
                 })
 
     if cmd == "verify" and isinstance(report, dict):
@@ -194,12 +194,12 @@ def build_sarif(
                         )
                     },
                     "locations": _artifact_location(target_file, line_no),
-                    "properties": {
+                    "properties": copy.deepcopy({
                         "spec": item["spec"],
                         "expect": item["expect"],
                         "violations": str(item["violations"]),
                         "witness": info,
-                    },
+                    }),
                 })
 
     shadow_items = report if (cmd == "shadow" and isinstance(report, list)) else list(shadows)
@@ -229,7 +229,7 @@ def build_sarif(
                 )
             },
             "locations": _artifact_location(shadow_uri, line_no),
-            "properties": props,
+            "properties": copy.deepcopy(props),
         })
 
     return {

@@ -60,32 +60,52 @@ def _clip_middle(text: str, limit: int) -> str:
 def _disambiguate_labels(raw_labels: list[str], limit: int) -> list[str]:
     """Shorten labels to `limit` chars while ensuring distinct raw strings never render identically."""
     labels = [_clip_middle(item, limit) for item in raw_labels]
-    groups: dict[str, list[int]] = {}
-    for idx, lbl in enumerate(labels):
-        groups.setdefault(lbl, []).append(idx)
-    for idxs in groups.values():
-        if len(idxs) <= 1:
-            continue
-        group_raws = [raw_labels[i] for i in idxs]
-        min_len = min(len(s) for s in group_raws)
-        diff_pos = 0
-        while diff_pos < min_len and len({s[diff_pos] for s in group_raws}) == 1:
-            diff_pos += 1
-        for i in idxs:
-            raw = raw_labels[i]
-            suffix = raw[raw.rfind("/"):] if "/" in raw else ""
-            win_budget = limit - 3 - len(suffix)
-            if win_budget >= 6:
-                start = max(0, diff_pos - 2)
-                window = raw[start : start + win_budget]
-                prefix = "..." if start > 0 else ""
-                body = f"{prefix}{window}"
-                if len(body) + len(suffix) <= limit:
-                    labels[i] = f"{body}{suffix}"
+    for _pass in range(4):
+        groups: dict[str, list[int]] = {}
+        for idx, lbl in enumerate(labels):
+            groups.setdefault(lbl, []).append(idx)
+        colliding = [idxs for idxs in groups.values() if len({raw_labels[i] for i in idxs}) > 1]
+        if not colliding:
+            return labels
+        for idxs in colliding:
+            bases: list[str] = []
+            suffixes: list[str] = []
+            for i in idxs:
+                raw = raw_labels[i]
+                slash = raw.rfind("/")
+                if slash >= 0:
+                    bases.append(raw[:slash])
+                    suffixes.append(raw[slash:])
                 else:
-                    labels[i] = f"...{window[: max(1, limit - 3 - len(suffix))]}{suffix}"
-            else:
-                labels[i] = _clip_middle(f"{raw[diff_pos:] or raw}", limit)
+                    bases.append(raw)
+                    suffixes.append("")
+            min_len = min(len(b) for b in bases)
+            diff_pos = 0
+            while diff_pos < min_len and len({b[diff_pos] for b in bases}) == 1:
+                diff_pos += 1
+            for pos_in_grp, i in enumerate(idxs):
+                base = bases[pos_in_grp]
+                suffix = suffixes[pos_in_grp]
+                win_budget = limit - 3 - len(suffix)
+                if win_budget >= 4:
+                    start = max(0, min(diff_pos - 1, len(base) - win_budget))
+                    window = base[start : start + win_budget]
+                    prefix = "..." if start > 0 else ""
+                    cand = f"{prefix}{window}{suffix}"
+                    if len(cand) > limit:
+                        cand = f"...{window[: max(1, limit - 3 - len(suffix))]}{suffix}"
+                    labels[i] = cand
+                else:
+                    labels[i] = _clip_middle(f"{base[diff_pos:] or base}{suffix}", limit)
+    # Final fallback: append numeric tag if tight budget still leaves identical shortened labels
+    final_groups: dict[str, list[int]] = {}
+    for idx, lbl in enumerate(labels):
+        final_groups.setdefault(lbl, []).append(idx)
+    for idxs in final_groups.values():
+        if len({raw_labels[i] for i in idxs}) > 1:
+            for seq, i in enumerate(idxs, 1):
+                tag = f"#{seq}"
+                labels[i] = labels[i][: max(1, limit - len(tag))] + tag
     return labels
 
 
@@ -297,12 +317,13 @@ def render_svg(
         ]
     else:
         grid_elements = [_svg_text(24, 92, axis_label, "#94a3b8", 'font-weight="bold"')]
-        for col_idx, col in enumerate(cols):
+        col_display_labels = _disambiguate_labels(cols, 13)
+        for col_idx, col_lbl in enumerate(col_display_labels):
             grid_elements.append(
                 _svg_text(
                     240 + col_idx * col_width + box_width // 2,
                     92,
-                    _clip_middle(col, 13),
+                    col_lbl,
                     "#94a3b8",
                     _CENTER_BOLD,
                 )
