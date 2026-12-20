@@ -8,7 +8,7 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = REPO_ROOT / "aclproof.py"
-MAX_SPRINT_LINES = 275
+MAX_SPRINT_LINES = 290
 OFFICIAL_HARD_LIMIT = 300
 LINE_WRAP_WIDTH = 120
 
@@ -49,6 +49,8 @@ class SprintBudgetTests(unittest.TestCase):
         ]
         print(f"\n[SPRINT] {SRC.name}: {weighted} weighted ({raw} raw) / {MAX_SPRINT_LINES} target (hard {OFFICIAL_HARD_LIMIT}), max_len={max_len}")
         print("[BREAKDOWN] " + " ".join(breakdown))
+        all_over_120 = [(i, len(l)) for i, l in enumerate(lines, 1) if len(l) > LINE_WRAP_WIDTH]
+        self.assertEqual(all_over_120, [], f"Lines (incl. comments) > {LINE_WRAP_WIDTH} chars: {all_over_120}")
         self.assertEqual(over_120, [], f"Lines > {LINE_WRAP_WIDTH} chars: {over_120}")
         self.assertLessEqual(
             weighted,

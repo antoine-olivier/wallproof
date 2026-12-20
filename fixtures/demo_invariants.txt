@@ -1,0 +1,7 @@
+# Security invariants for production edge ACL (Zelkova-style verify specs)
+# 1. Quarantined /30 hosts MUST NOT reach internal admin port 8443
+deny tcp 10.4.12.4/30 host 172.16.0.9 eq 8443
+# 2. Production web tier MUST reach HTTPS 443
+allow tcp 10.4.0.0/16 host 172.16.0.9 eq https
+# 3. Operations subnet MUST reach SSH 22 on edge bastion
+allow tcp 10.9.0.0/24 host 172.16.0.9 eq ssh

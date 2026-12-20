@@ -180,7 +180,7 @@ class CiscoIOSHostileParserTests(unittest.TestCase):
 
     def test_cisco_trailing_log_and_log_input(self) -> None:
         a = aclproof.parse_policy("10 deny tcp 10.0.0.0 0.0.0.255 any eq 22 log\n20 permit ip any any log-input")
-        b = aclproof.parse_policy("deny tcp 10.0.0.0/24 any 22\nallow any any any any")
+        b = aclproof.parse_policy("deny tcp 10.0.0.0/24 any 22\nallow any any4 any4 any")
         self.assertEqual(aclproof.run_diff(a, b)["verdict"], "EQUIVALENT")
 
     def test_cisco_headers_comments_and_remarks(self) -> None:
@@ -679,6 +679,187 @@ class AdversarialPerformanceAndBudgetTests(unittest.TestCase):
         ra = aclproof.parse_policy((FIX_DIR / "demo_cisco_old.txt").read_text("utf-8"))
         with self.assertRaises(aclproof.BudgetExceeded):
             aclproof.run_shadow(ra, max_states=1)
+
+
+class VerifierHardeningAndInvariantsTests(unittest.TestCase):
+    def test_p0_af0_diff_transitivity_and_congruence(self) -> None:
+        a = aclproof.parse_policy("allow tcp any any 443")
+        b = aclproof.parse_policy("allow tcp any4 any4 443")
+        c = aclproof.parse_policy("allow tcp any4 any4 443\ndeny udp 2001:db8::1/128 ::1/128 9999")
+        self.assertEqual(aclproof.run_diff(a, b)["verdict"], "NOT_EQUIVALENT")
+        self.assertEqual(aclproof.run_diff(b, c)["verdict"], "EQUIVALENT")
+        self.assertEqual(aclproof.run_diff(a, c)["verdict"], "NOT_EQUIVALENT")
+
+    def test_p0_af0_live_rule_not_falsely_shadowed(self) -> None:
+        rules = aclproof.parse_policy("allow tcp 0.0.0.0/0 0.0.0.0/0 443\ndeny tcp any any 443\nallow tcp ::/0 ::/0 443")
+        sh = aclproof.run_shadow(rules)
+        self.assertEqual([s["rule"] for s in sh], ["#3"])
+        pruned = [r for r in rules if r[0] not in {s["rule"] for s in sh}]
+        self.assertEqual(aclproof.run_diff(rules, pruned)["verdict"], "EQUIVALENT")
+
+    def test_p0_aws_sg_icmp_type_code_rejected(self) -> None:
+        for fp, tp in [(3, 4), (0, 0), (8, 8)]:
+            sg = json.dumps({"IpPermissions": [{"IpProtocol": "icmp", "FromPort": fp, "ToPort": tp,
+                                                "IpRanges": [{"CidrIp": "10.0.0.0/8"}]}]})
+            with self.assertRaises(ValueError, msg=f"accepted AWS SG ICMP ({fp}, {tp})"):
+                aclproof.parse_policy(sg)
+
+    def test_p0_aws_multi_object_wrapper_rejected(self) -> None:
+        multi_sg = json.dumps({"SecurityGroups": [
+            {"IpPermissions": [{"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "IpRanges": [{"CidrIp": "10.0.0.0/8"}]}]},
+            {"IpPermissions": [{"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}]},
+        ]})
+        with self.assertRaises(ValueError):
+            aclproof.parse_policy(multi_sg)
+
+    def test_p1_cli_missing_file_and_bad_syntax_exit_2(self) -> None:
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc_nf = aclproof.main(["diff", "nonexistent_policy_file.txt", str(FIX_DIR / "demo_cisco_new.txt")])
+            rc_eg = aclproof.main(["diff", str(FIX_DIR / "demo_aws_sg.json"), str(FIX_DIR / "demo_aws_sg.json"), "--egress"])
+        self.assertEqual((rc_nf, rc_eg), (2, 2))
+        self.assertIn("ERROR:", err.getvalue())
+
+    def test_p1_bare_ipv4_src_with_bare_ipv4_and_cidr_dst(self) -> None:
+        r1 = aclproof.parse_policy("allow tcp 10.0.0.1 172.16.0.1 443")
+        r2 = aclproof.parse_policy("allow tcp 10.0.0.1 172.16.0.1/32 443")
+        r3 = aclproof.parse_policy("allow tcp 10.0.0.1/32 172.16.0.1/32 443")
+        self.assertEqual(aclproof.run_diff(r1, r3)["verdict"], "EQUIVALENT")
+        self.assertEqual(aclproof.run_diff(r2, r3)["verdict"], "EQUIVALENT")
+
+    def test_p1_malformed_aws_json_raises_value_error_not_crash(self) -> None:
+        cases = [
+            '{"Entries":[{"Protocol":"6","RuleAction":"allow","CidrBlock":"10.0.0.0/8"}]}',
+            '{"Entries":[{"RuleNumber":100,"Protocol":"6","RuleAction":null,"CidrBlock":"10.0.0.0/8"}]}',
+            '{"Entries":[{"RuleNumber":100,"RuleAction":"allow","CidrBlock":"10.0.0.0/8"}]}',
+            '{"Entries":[{"RuleNumber":100,"Protocol":"6","RuleAction":"allow","CidrBlock":"10.0.0.0/8","PortRange":{"From":443}}]}',
+            '{"Entries":[{"RuleNumber":100,"Protocol":"1","RuleAction":"allow","CidrBlock":"10.0.0.0/8","IcmpTypeCode":{"Type":null,"Code":null}}]}',
+            '{"Entries":null}',
+            '{"NetworkAcls":123}',
+            '{"IpPermissions":[{"IpProtocol":"tcp","FromPort":443,"IpRanges":[{"CidrIp":"10.0.0.0/8"}]}]}',
+            '{"IpPermissions":[{"IpProtocol":"tcp","FromPort":443,"ToPort":443,"IpRanges":null}]}',
+        ]
+        for raw in cases:
+            with self.assertRaises(ValueError, msg=f"did not raise ValueError on {raw}"):
+                aclproof.parse_policy(raw)
+
+    def test_p1_case_insensitive_any_port_and_gt_lt_bounds(self) -> None:
+        a = aclproof.parse_policy("ALLOW TCP ANY ANY ANY")
+        b = aclproof.parse_policy("allow tcp any any any")
+        self.assertEqual(aclproof.run_diff(a, b)["verdict"], "EQUIVALENT")
+        for bad in ("permit tcp any any gt -1", "permit tcp any any lt 65536"):
+            with self.assertRaises(ValueError):
+                aclproof.parse_policy(bad)
+
+    def test_p1_128_tight_boxes_never_starve_leak_cidrs_or_svg(self) -> None:
+        ra = aclproof.parse_policy("\n".join(f"allow tcp 10.0.0.1/32 172.16.0.1/32 {p}" for p in range(1, 135)))
+        rb = aclproof.parse_policy("allow tcp 10.9.9.9/32 172.16.0.9/32 443")
+        rep = aclproof.run_diff(ra, rb)
+        self.assertEqual(rep["families"][0]["leaked_cidrs"], ["10.9.9.9/32"])
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "leak.svg"
+            aclproof.render_svg(rep, p)
+            self.assertIn("LEAK", p.read_text("utf-8"))
+
+    def test_p1_svg_renders_leak_beyond_48_boxes(self) -> None:
+        lines = [f"allow tcp 10.0.0.2/32 172.16.0.{i}/32 1" for i in range(1, 48)]
+        lines += ["allow tcp 10.0.0.1/32 172.16.0.1/32 2", "allow tcp 10.0.0.2/32 172.16.0.1/32 2"]
+        rep = aclproof.run_diff([], aclproof.parse_policy("\n".join(lines)))
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "b49.svg"
+            aclproof.render_svg(rep, p)
+            svg = p.read_text("utf-8")
+            self.assertIn("10.0.0.2/32", svg)
+            row2 = svg.split("10.0.0.2/32")[1].split("10.0.0.1/32")[0]
+            self.assertEqual(row2.count(">LEAK<"), 2)
+            self.assertNotIn(">OK<", row2)
+
+    def test_p1_leaf_heavy_policy_no_cache_eviction_or_spurious_budget(self) -> None:
+        ra = aclproof.parse_policy("\n".join(f"allow tcp 10.0.{i // 256}.{i % 256}/32 any4 443" for i in range(272)))
+        rb = aclproof.parse_policy("\n".join(f"allow tcp any4 172.16.{j // 256}.{j % 256}/32 443" for j in range(270)))
+        rep = aclproof.run_diff(ra, rb, max_states=400)
+        self.assertEqual(rep["verdict"], "NOT_EQUIVALENT")
+        self.assertLessEqual(rep["families"][0]["states"], 350)
+
+    def test_p2_cisco_ipv6_proto_bom_and_empty_remark(self) -> None:
+        text = "\ufeffipv6 access-list V6_IN\n access-list 101 remark\n 10 deny ipv6 any any\n"
+        rules = aclproof.parse_policy(text)
+        self.assertEqual((len(rules), rules[0][2]), (1, 6))
+
+    def test_p2_rejects_integer_cidr_duplicate_nacl_and_icmp_port(self) -> None:
+        int_cidr = '{"Entries":[{"RuleNumber":100,"Protocol":"6","RuleAction":"allow","CidrBlock":167772160}]}'
+        dup_nacl = '{"Entries":[{"RuleNumber":100,"Protocol":"6","RuleAction":"allow","CidrBlock":"10.0.0.0/8"},{"RuleNumber":100,"Protocol":"6","RuleAction":"deny","CidrBlock":"10.0.0.0/8"}]}'
+        for raw in (int_cidr, dup_nacl, "allow icmp 10.0.0.0/24 any 8"):
+            with self.assertRaises(ValueError):
+                aclproof.parse_policy(raw)
+
+    def test_p2_svg_dual_stack_prioritizes_leak_and_compacts_huge_counts(self) -> None:
+        ra = aclproof.parse_policy("allow tcp 10.0.0.0/24 any4 22")
+        rb = aclproof.parse_policy("allow tcp 2001:db8:dead::42/128 any6 8443")
+        rep = aclproof.run_diff(ra, rb)
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "dual.svg"
+            aclproof.render_svg(rep, p, [
+                {"rule": "#70", "action": "DENY", "shadowed_by": ["#50", "#60"]},
+                {"rule": "#75", "action": "DENY", "shadowed_by": ["#50"]},
+            ])
+            svg = p.read_text("utf-8")
+            self.assertIn("2001:db8:dead::42", svg)
+            self.assertIn("2^128 leaked", svg)
+            self.assertIn("(+1)", svg)
+            ET.fromstring(svg)
+
+    def test_p2_cli_rejects_extra_positional_args_exit_2(self) -> None:
+        for argv in (["demo", "extra.txt"], ["diff", "a", "b", "c"], ["shadow", "a", "b"]):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                with self.assertRaises(SystemExit) as cm:
+                    aclproof.main(argv)
+            self.assertEqual(cm.exception.code, 2)
+
+    def test_verify_bundled_invariants_pass_old_and_fail_new(self) -> None:
+        old_p = str(FIX_DIR / "demo_cisco_old.txt")
+        new_p = str(FIX_DIR / "demo_cisco_new.txt")
+        inv_p = str(FIX_DIR / "demo_invariants.txt")
+        b_pass, b_fail = io.StringIO(), io.StringIO()
+        with redirect_stdout(b_pass):
+            rc_pass = aclproof.main(["verify", old_p, inv_p])
+        with redirect_stdout(b_fail):
+            rc_fail = aclproof.main(["verify", new_p, inv_p, "--json"])
+        self.assertEqual((rc_pass, rc_fail), (0, 1))
+        self.assertIn("Verdict: PASS", b_pass.getvalue())
+        data = json.loads(b_fail.getvalue())
+        self.assertEqual(data["verdict"], "FAIL")
+        self.assertEqual([r["passed"] for r in data["results"]], [False, True, False])
+        self.assertEqual(data["results"][0]["witness"]["packet"], "10.4.12.4 -> 172.16.0.9:8443/tcp")
+        self.assertEqual(data["results"][2]["witness"]["packet"], "10.9.0.0 -> 172.16.0.9:22/tcp")
+
+    def test_verify_dual_stack_ipv6_and_default_allow(self) -> None:
+        rules = aclproof.parse_policy("deny tcp 2001:db8:bad::/48 any6 22\nallow tcp 2001:db8::/32 any6 443")
+        specs = aclproof.parse_policy("deny tcp 2001:db8:bad::1/128 ::1/128 22\nallow tcp 2001:db8:1::1/128 ::1/128 443")
+        self.assertEqual(aclproof.run_verify(rules, specs)["verdict"], "PASS")
+        self.assertEqual(aclproof.run_verify([], aclproof.parse_policy("allow tcp 10.0.0.1/32 10.0.0.2/32 80"), True)["verdict"], "PASS")
+
+    def test_verify_differential_oracle_20_random_worlds(self) -> None:
+        rng = random.Random(202699)
+        src_base = int(ipaddress.IPv4Address("10.0.0.0"))
+        dst_base = int(ipaddress.IPv4Address("172.16.0.0"))
+        for _ in range(20):
+            ra = [(rid, al, 4, dims) for rid, al, dims in gen_mini_policy(rng, 8)]
+            sp = [(rid, al, 4, dims) for rid, al, dims in gen_mini_policy(rng, 3)]
+            res = aclproof.run_verify(ra, sp)
+            raw_ra = [(rid, al, dims) for rid, al, _af, dims in ra]
+            for item, (_srid, want, _saf, (spr, spt, ssrc, sdst)) in zip(res["results"], sp):
+                brute_viol = 0
+                for pr in range(spr[0], spr[1]):
+                    for pt in range(spt[0], spt[1]):
+                        for s in range(ssrc[0], ssrc[1]):
+                            for d in range(sdst[0], sdst[1]):
+                                da, _ = eval_linear(raw_ra, (pr, pt, s, d), False)
+                                if da != want:
+                                    brute_viol += 1
+                self.assertEqual(item["violations"], brute_viol)
+                self.assertEqual(item["passed"], brute_viol == 0)
 
 
 if __name__ == "__main__":
