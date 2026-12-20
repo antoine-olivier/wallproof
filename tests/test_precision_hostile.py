@@ -532,25 +532,176 @@ class AlgebraicAndPropertyFuzzingTests(unittest.TestCase):
                 self.assertEqual(pruned, mask & -mask)
 
     def test_verify_soundness_and_completeness_against_independent_linear_oracle(self) -> None:
+        """Non-circular bidirectional verify proof: checks BOTH FAIL (soundness) and PASS (completeness)."""
         rng = random.Random(777)
-        for trial in range(100):
-            pol = _random_policy(rng, rng.randint(1, 8))
-            specs = _random_policy(rng, rng.randint(1, 3))
+        mini_protos = [(6, 7), (17, 18)]
+        mini_ports = [(80, 81), (443, 444), (0, 65536)]
+        mini_ips = [(0, 1), (1, 2), (0, 4)]
+        checked_pass = 0
+        checked_fail = 0
+
+        for trial in range(120):
+            pol: list[wallproof.Rule] = []
+            for i in range(1, rng.randint(1, 6)):
+                pol.append(wallproof.make_rule(
+                    f"P{i}", rng.choice([True, False]),
+                    rng.choice(mini_protos), rng.choice(mini_ports),
+                    rng.choice(mini_ips), 4, rng.choice(mini_ips), 4,
+                ))
+            spec = wallproof.make_rule(
+                "S1", rng.choice([True, False]),
+                rng.choice(mini_protos), rng.choice(mini_ports),
+                rng.choice(mini_ips), 4, rng.choice(mini_ips), 4,
+            )
             def_allow = rng.choice([True, False])
-            res = wallproof.run_verify(pol, specs, def_allow=def_allow)
-            for item, spec in zip(res["results"], specs):
-                want = spec[1]
-                if not item["passed"]:
-                    self.assertIsNotNone(item["witness"])
-                    pkt = item["witness"]["packet"]
-                    af = 6 if "[" in pkt else 4
-                    p, pt, s, d = _parse_witness_packet(pkt, af)
-                    # Witness must match the spec box AND disagree with want on policy!
-                    spec_dec, spec_rid = _independent_eval_packet([spec], af, p, pt, s, d, not want)
-                    pol_dec, _ = _independent_eval_packet(pol, af, p, pt, s, d, def_allow)
-                    self.assertEqual(spec_rid, spec[0], f"trial {trial}: witness outside spec box")
-                    self.assertEqual(spec_dec, want)
-                    self.assertNotEqual(pol_dec, want, f"trial {trial}: witness did not violate spec")
+            res = wallproof.run_verify(pol, [spec], def_allow=def_allow)
+            item = res["results"][0]
+            want = spec[1]
+
+            if not item["passed"]:
+                checked_fail += 1
+                self.assertIsNotNone(item["witness"])
+                pkt = item["witness"]["packet"]
+                p, pt, s, d = _parse_witness_packet(pkt, 4)
+                spec_dec, spec_rid = _independent_eval_packet([spec], 4, p, pt, s, d, not want)
+                pol_dec, _ = _independent_eval_packet(pol, 4, p, pt, s, d, def_allow)
+                self.assertEqual(spec_rid, spec[0], f"trial {trial}: witness outside spec box")
+                self.assertEqual(spec_dec, want)
+                self.assertNotEqual(pol_dec, want, f"trial {trial}: witness did not violate spec")
+            else:
+                checked_pass += 1
+                self.assertIsNone(item["witness"])
+                # Exhaustively verify across the entire mini-world packet grid that 0 violations exist!
+                for proto in (6, 17):
+                    for port in (80, 443, 22):
+                        for src in range(4):
+                            for dst in range(4):
+                                _, spec_rid = _independent_eval_packet([spec], 4, proto, port, src, dst, not want)
+                                if spec_rid == spec[0]:
+                                    pol_dec, _ = _independent_eval_packet(pol, 4, proto, port, src, dst, def_allow)
+                                    self.assertEqual(
+                                        pol_dec,
+                                        want,
+                                        f"trial {trial}: false PASS missed violation ({proto},{port},{src},{dst})",
+                                    )
+
+        self.assertGreater(checked_pass, 10, "Must exercise PASS (completeness) branch thoroughly")
+        self.assertGreater(checked_fail, 10, "Must exercise FAIL (soundness) branch thoroughly")
+
+    def test_r5_p1_aws_sg_missing_protocol_and_all_traffic_with_ports_rejected(self) -> None:
+        bad_docs = [
+            {"IpPermissions": [{"FromPort": 443, "ToPort": 443, "IpRanges": [{"CidrIp": "10.0.0.0/8"}]}]},
+            {"IpPermissions": [{"IpProtocol": "-1", "FromPort": 443, "ToPort": 443, "IpRanges": [{"CidrIp": "10.0.0.0/8"}]}]},
+            {
+                "Entries": [{
+                    "RuleNumber": 10,
+                    "Protocol": "-1",
+                    "RuleAction": "allow",
+                    "CidrBlock": "10.0.0.0/8",
+                    "PortRange": {"From": 443, "To": 443},
+                }]
+            },
+        ]
+        for idx, doc in enumerate(bad_docs):
+            with self.subTest(case=idx):
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy(json.dumps(doc))
+
+    def test_r5_p1_icmp_negative_type_and_explicit_full_range_ports_rejected(self) -> None:
+        bad_inputs = [
+            json.dumps({
+                "Entries": [{
+                    "RuleNumber": 10,
+                    "Protocol": "1",
+                    "RuleAction": "allow",
+                    "CidrBlock": "10.0.0.0/8",
+                    "IcmpTypeCode": {"Type": -999, "Code": -2},
+                }]
+            }),
+            json.dumps({
+                "Entries": [{
+                    "RuleNumber": 10,
+                    "Protocol": "1",
+                    "RuleAction": "allow",
+                    "CidrBlock": "10.0.0.0/8",
+                    "PortRange": {"From": 0, "To": 65535},
+                }]
+            }),
+            json.dumps({
+                "IpPermissions": [{
+                    "IpProtocol": "icmp",
+                    "FromPort": 0,
+                    "ToPort": 65535,
+                    "IpRanges": [{"CidrIp": "10.0.0.0/8"}],
+                }]
+            }),
+            "allow icmp 10.0.0.0/24 any 0-65535",
+            "permit icmp 10.0.0.0 0.0.0.255 any range 0 65535",
+        ]
+        for idx, raw in enumerate(bad_inputs):
+            with self.subTest(case=idx):
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy(raw)
+
+    def test_r5_p1_truncated_standard_and_malformed_cisco_headers_rejected(self) -> None:
+        for bad_hdr in (
+            "ip access-list extended",
+            "ip access-list standard MY_STD",
+            "ip access-list bogus foo bar",
+            "ipv6 access-list",
+            "ipv6 access-list extended V6",
+            "ipv6 access-list standard V6",
+            "ipv6 access-list V6 EXTRA",
+        ):
+            with self.subTest(header=bad_hdr):
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy(bad_hdr)
+
+    def test_r5_p1_direct_api_invalid_af_and_non_bool_egress_rejected(self) -> None:
+        for bad_af in (0, 5, 99, True, False):
+            with self.subTest(af=bad_af):
+                with self.assertRaises(ValueError):
+                    wallproof.family_rules([], bad_af)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    wallproof.diff_family([], [], False, False, af=bad_af)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    wallproof.shadow_family([], af=bad_af)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    wallproof.ip_cidrs(bad_af, (0, 1))  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    wallproof.fmt_witness((6, 80, 0, 0, -1, -1), bad_af, [], [], False, True)  # type: ignore[arg-type]
+        for bad_egress in (0, 1, "false", None):
+            with self.subTest(egress=bad_egress):
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy("allow tcp any any 80", egress=bad_egress)  # type: ignore[arg-type]
+
+    def test_r5_p2_empty_svg_negative_zero_port_empty_cidr_and_xml_ctrl_chars(self) -> None:
+        proc = subprocess.run([sys.executable, CLI, "demo", "--svg", ""], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2)
+
+        with self.assertRaises(ValueError):
+            wallproof.parse_port(["eq", "-0"])
+
+        empty_v4_with_v6 = json.dumps({
+            "Entries": [{
+                "RuleNumber": 10,
+                "Protocol": "6",
+                "RuleAction": "allow",
+                "CidrBlock": "",
+                "Ipv6CidrBlock": "2001:db8::/32",
+            }]
+        })
+        with self.assertRaises(ValueError):
+            wallproof.parse_policy(empty_v4_with_v6)
+
+        import xml.etree.ElementTree as ET
+        pol_a = [("#1\x01\x07\x0bBAD", False, 4, ((6, 7), (80, 81), (0, 1), (0, 1)))]
+        pol_b = [("#2\x1fOK", True, 4, ((6, 7), (80, 81), (0, 1), (0, 1)))]
+        rep = wallproof.run_diff(pol_a, pol_b)
+        with tempfile.TemporaryDirectory() as tmp:
+            svg_path = pathlib.Path(tmp) / "ctrl.svg"
+            wallproof.render_svg(rep, svg_path)
+            ET.fromstring(svg_path.read_text(encoding="utf-8"))
 
     def test_adversarial_parser_fuzzing_1000_mutated_inputs_never_crash_unhandled(self) -> None:
         rng = random.Random(2026)

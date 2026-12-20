@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import pathlib
+import re
 from typing import Any
 
 from .analysis import ip_cidrs
@@ -39,8 +40,12 @@ def _svg_rect(x: int, y: int, width: int, height: int, fill: str, rx: int = 5) -
     return f'<rect x="{x}" y="{y}" width="{width}" height="{height}" rx="{rx}" fill="{fill}"/>'
 
 
+_XML_ILLEGAL_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
 def _svg_text(x: int, y: int, body: str, fill: str = "#e2e8f0", extra: str = "") -> str:
-    return f'<text x="{x}" y="{y}" fill="{fill}" {extra}>{html.escape(body[:100])}</text>'
+    safe_body = _XML_ILLEGAL_CTRL.sub("", body)[:100]
+    return f'<text x="{x}" y="{y}" fill="{fill}" {extra}>{html.escape(safe_body)}</text>'
 
 
 def _svg_cell(x: int, y: int, box_width: int, status: str | None) -> str:

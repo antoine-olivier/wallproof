@@ -75,6 +75,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"invalid arguments for {args.cmd}")
     if args.svg is not None and args.cmd in {"shadow", "verify"}:
         parser.error(f"--svg is not supported for {args.cmd}")
+    if args.svg is not None and not args.svg.strip():
+        parser.error("--svg path cannot be empty")
     if args.max_states <= 0:
         parser.error("--max-states must be a positive integer")
 

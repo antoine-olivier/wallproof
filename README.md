@@ -18,7 +18,7 @@ You only need Python 3.10 or newer. No package install, no network access, no co
 python -m unittest discover -s tests -v
 ```
 
-This single command runs **120 deterministic tests** in ~8 seconds, covering:
+This single command runs **125 deterministic tests** in ~8 seconds, covering:
 - **445 brute-forced mini-worlds** spanning over 1.15 million concrete packets against an independent non-circular oracle.
 - **200 seeded random dual-stack policies** checked for reflexivity, anti-symmetry, default-flip duality, shadow-deletion equivalence, and independent witness soundness.
 - **1,000 mutated hostile inputs** fuzzed against the parsers to verify zero unhandled crashes.
@@ -117,6 +117,7 @@ Every claim below is backed by at least one named test in `tests/`. `test_readme
 | Non-standard JSON `NaN`, `Infinity`, `-Infinity`, and 5,000-level deep nesting fail with `ValueError` | `test_aws_json_rejects_nan_infinity_and_deep_nesting`, `test_p1_malformed_aws_json_raises_value_error_not_crash` |
 | NUL bytes, invalid UTF-8 binary files, and non-ASCII Unicode digits rejected loudly | `test_parser_rejects_nul_bytes_invalid_utf8_and_non_ascii_digits` |
 | IPv6 interface scope IDs and mismatched IPv4 or IPv6 JSON CIDR fields rejected | `test_parser_rejects_ipv6_scope_ids_and_mismatched_aws_cidr_families` |
+| Missing `IpProtocol` in Security Groups, explicit ports on AWS `Protocol: "-1"`, invalid ICMP type or explicit ICMP port ranges, bad direct API `af` or `egress`, and empty `--svg ""` fail closed | `test_r5_p1_aws_sg_missing_protocol_and_all_traffic_with_ports_rejected`, `test_r5_p1_icmp_negative_type_and_explicit_full_range_ports_rejected`, `test_r5_p1_direct_api_invalid_af_and_non_bool_egress_rejected`, `test_r5_p2_empty_svg_negative_zero_port_empty_cidr_and_xml_ctrl_chars` |
 | Non-positive `--max-states`, non-bool API defaults, bad CLI args, missing files, and unwritable SVG paths exit `2` | `test_cli_and_api_reject_non_positive_max_states_and_non_bool_defaults`, `test_cli_handles_unwritable_svg_path_and_module_entrypoint`, `test_p1_cli_missing_file_and_bad_syntax_exit_2`, `test_p2_cli_rejects_extra_positional_args_exit_2`, `test_r2_p2_cli_rejects_svg_on_shadow_and_verify` |
 
 ### 3. Ambiguous Inputs
@@ -126,7 +127,7 @@ Every claim below is backed by at least one named test in `tests/`. `test_readme
 | Duplicate JSON keys rejected via `object_pairs_hook` to prevent action key smuggling | `test_aws_json_rejects_duplicate_keys_anti_smuggling` |
 | Entries defining both `CidrBlock` and `Ipv6CidrBlock`, or both `CidrIp` and `CidrIpv6`, rejected | `test_aws_json_rejects_dual_ipv4_and_ipv6_cidr_in_same_entry` |
 | Mixed NACL and Security Group keys or multi-object cloud wrappers rejected | `test_aws_json_rejects_mixed_nacl_and_sg_keys_or_wrappers`, `test_p0_aws_multi_object_wrapper_rejected` |
-| Extra trailing tokens, double `log`, and truncated Cisco headers rejected | `test_cisco_rejects_ambiguous_extra_tokens_and_truncated_headers` |
+| Extra trailing tokens, double `log`, standard ACL headers, and truncated Cisco headers rejected | `test_cisco_rejects_ambiguous_extra_tokens_and_truncated_headers`, `test_r5_p1_truncated_standard_and_malformed_cisco_headers_rejected` |
 | Duplicate rule IDs across numbered or unnumbered ACL blocks never collide in shadowing proofs | `test_r2_p0_shadow_duplicate_rule_ids_never_collide` |
 
 ### 4. Huge Inputs and Fail-Closed State Budget

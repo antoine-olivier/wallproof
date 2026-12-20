@@ -6,12 +6,23 @@ import ipaddress
 from typing import Any
 
 from .fdd import diff_family, family_rules, shadow_family
-from .models import IP, PNAME, FamilyRule, FullBox4D, Rule, Span, require_strict_bool, validate_max_states
+from .models import (
+    IP,
+    PNAME,
+    FamilyRule,
+    FullBox4D,
+    Rule,
+    Span,
+    require_strict_bool,
+    validate_af,
+    validate_max_states,
+)
 
 
 def ip_cidrs(af: int, span: Span) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
     """Convert a half-open integer IP range [lo, hi) into minimal CIDR prefix blocks."""
-    return list(ipaddress.summarize_address_range(IP[af](span[0]), IP[af](span[1] - 1)))
+    af_val = validate_af(af)
+    return list(ipaddress.summarize_address_range(IP[af_val](span[0]), IP[af_val](span[1] - 1)))
 
 
 def fmt_witness(
@@ -23,12 +34,13 @@ def fmt_witness(
     def_b: bool,
 ) -> dict[str, str] | None:
     """Format a concrete 4-tuple counterexample packet with matching old and new rules."""
+    af_val = validate_af(af)
     if witness is None:
         return None
 
     proto, port, src_int, dst_int, idx_a, idx_b = witness
-    src_str = str(IP[af](src_int))
-    dst_str = f"[{IP[6](dst_int)}]" if af == 6 else str(IP[4](dst_int))
+    src_str = str(IP[af_val](src_int))
+    dst_str = f"[{IP[6](dst_int)}]" if af_val == 6 else str(IP[4](dst_int))
     proto_str = PNAME.get(proto, str(proto))
 
     def format_decision(rules: list[FamilyRule], idx: int, default_allow: bool) -> str:

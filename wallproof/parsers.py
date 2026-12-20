@@ -61,11 +61,11 @@ def parse_proto(token: Any) -> Span:
 
 
 def _port_number(token: str) -> int:
-    """Resolve a Cisco named port or ASCII base-10 integer string."""
+    """Resolve a Cisco named port or non-negative ASCII base-10 integer string."""
     key = token.lower()
     if key in PORTS:
         return PORTS[key]
-    if key.isascii() and (key.isdigit() or (key.startswith("-") and key[1:].isdigit())):
+    if key.isascii() and key.isdigit():
         return int(key)
     raise ValueError(f"invalid port token: {token}")
 
@@ -188,8 +188,8 @@ def _extract_single_cidr(obj: dict[str, Any], v4_key: str, v6_key: str) -> tuple
         raise ValueError(f"expected JSON object for CIDR entry, got {type(obj).__name__}")
     v4 = obj.get(v4_key)
     v6 = obj.get(v6_key)
-    has_v4 = v4 is not None and v4 != ""
-    has_v6 = v6 is not None and v6 != ""
+    has_v4 = v4 is not None
+    has_v6 = v6 is not None
     if has_v4 and has_v6:
         raise ValueError(f"ambiguous dual CIDR entry with both {v4_key} and {v6_key}")
     if not has_v4 and not has_v6:
@@ -241,7 +241,7 @@ def _parse_aws_nacl(entries: list[Any], egress: bool) -> list[Rule]:
                 raise ValueError("AWS NACL IcmpTypeCode must be an object")
             ic_type = require_strict_int(ic["Type"], "IcmpTypeCode.Type")
             ic_code = require_strict_int(ic["Code"], "IcmpTypeCode.Code")
-            if ic_type >= 0 or ic_code >= 0:
+            if ic_type != -1 or ic_code != -1:
                 raise ValueError(f"unsupported specific ICMP type/code: {ic_type}/{ic_code}")
 
         filtered.append((rule_num, entry))
@@ -249,8 +249,14 @@ def _parse_aws_nacl(entries: list[Any], egress: bool) -> list[Rule]:
     filtered.sort(key=lambda item: item[0])
     rules: list[Rule] = []
     for rule_num, entry in filtered:
-        proto = parse_proto(entry["Protocol"])
-        if "PortRange" in entry and entry["PortRange"] is not None:
+        raw_proto = entry["Protocol"]
+        proto = parse_proto(raw_proto)
+        has_port_range = "PortRange" in entry and entry["PortRange"] is not None
+        if has_port_range:
+            if str(raw_proto).lower() == "-1":
+                raise ValueError("AWS NACL Protocol '-1' (all traffic) does not support explicit PortRange")
+            if proto in _ICMP_SPANS:
+                raise ValueError(f"unsupported PortRange on ICMP NACL rule #{rule_num}")
             pr = entry["PortRange"]
             if not isinstance(pr, dict):
                 raise ValueError("AWS NACL PortRange must be a JSON object")
@@ -274,17 +280,17 @@ def _parse_aws_nacl(entries: list[Any], egress: bool) -> list[Rule]:
     return rules
 
 
-def _parse_aws_sg_ports(perm: dict[str, Any]) -> Span:
-    """Parse AWS Security Group FromPort/ToPort; both omitted or both -1 means all ports."""
+def _parse_aws_sg_ports(perm: dict[str, Any]) -> tuple[Span, bool]:
+    """Parse AWS Security Group FromPort/ToPort; return (span, has_explicit_bounds)."""
     lo = perm.get("FromPort")
     hi = perm.get("ToPort")
     if lo is None and hi is None:
-        return (0, 65536)
+        return (0, 65536), False
     lo_int = require_strict_int(lo, "FromPort")
     hi_int = require_strict_int(hi, "ToPort")
     if lo_int == -1 and hi_int == -1:
-        return (0, 65536)
-    return port_span(lo_int, hi_int)
+        return (0, 65536), False
+    return port_span(lo_int, hi_int), True
 
 
 def _parse_aws_sg(perms: list[Any], egress: bool) -> list[Rule]:
@@ -296,9 +302,16 @@ def _parse_aws_sg(perms: list[Any], egress: bool) -> list[Rule]:
         for dyn_key in ("UserIdGroupPairs", "PrefixListIds"):
             if dyn_key in perm and perm[dyn_key] not in (None, []):
                 raise ValueError(f"unsupported dynamic AWS SG reference ({dyn_key})")
+        if "IpProtocol" not in perm:
+            raise ValueError(f"AWS SG permission #{perm_idx} missing required IpProtocol")
 
-        proto = parse_proto(perm.get("IpProtocol", "-1"))
-        port = _parse_aws_sg_ports(perm)
+        raw_proto = perm["IpProtocol"]
+        proto = parse_proto(raw_proto)
+        port, has_explicit_ports = _parse_aws_sg_ports(perm)
+        if has_explicit_ports and str(raw_proto).lower() == "-1":
+            raise ValueError("AWS SG IpProtocol '-1' (all traffic) does not support explicit port bounds")
+        if has_explicit_ports and proto in _ICMP_SPANS:
+            raise ValueError(f"unsupported ICMP type/code port bounds in SG permission #{perm_idx}")
         ip_ranges = perm.get("IpRanges", [])
         ipv6_ranges = perm.get("Ipv6Ranges", [])
         if not isinstance(ip_ranges, list) or not isinstance(ipv6_ranges, list):
@@ -395,6 +408,7 @@ def parse_policy(text: str, egress: bool = False) -> list[Rule]:
     """
     if not isinstance(text, str):
         raise ValueError(f"expected policy text string, got {type(text).__name__}")
+    eg = require_strict_bool(egress, "egress")
     if len(text.encode("utf-8")) > MAX_INPUT_BYTES:
         raise ValueError(f"policy input exceeds {MAX_INPUT_BYTES} byte safety limit")
     if "\x00" in text:
@@ -410,7 +424,7 @@ def parse_policy(text: str, egress: bool = False) -> list[Rule]:
             )
         except RecursionError:
             raise ValueError("malformed JSON: nesting depth exceeded") from None
-        return parse_aws_json(data, egress=egress)
+        return parse_aws_json(data, egress=eg)
 
     rules: list[Rule] = []
     for lineno, raw in enumerate(cleaned.splitlines(), 1):
@@ -420,8 +434,12 @@ def parse_policy(text: str, egress: bool = False) -> list[Rule]:
             continue
         lower = [tok.lower() for tok in tokens]
 
-        if len(lower) >= 3 and lower[0] in {"ip", "ipv6"} and lower[1] == "access-list":
-            continue
+        if lower[0] in {"ip", "ipv6"} and len(lower) >= 2 and lower[1] == "access-list":
+            if lower[0] == "ip" and len(lower) == 4 and lower[2] == "extended":
+                continue
+            if lower[0] == "ipv6" and len(lower) == 3 and lower[2] not in {"standard", "extended"}:
+                continue
+            raise ValueError(f"line {lineno}: invalid or unsupported Cisco access-list header")
 
         if lower[0].isascii() and lower[0].isdigit():
             rid, pos = f"#{tokens[0]}", 1
@@ -453,7 +471,10 @@ def parse_policy(text: str, egress: bool = False) -> list[Rule]:
         proto_family = _PROTO_FAMILY.get(lower[pos + 1], 0)
         src, saf, nxt = parse_addr(tokens, pos + 2, is_src=True, cisco=is_cisco)
         dst, daf, nxt = parse_addr(tokens, nxt, is_src=False, cisco=is_cisco)
-        port = parse_port(tokens[nxt:])
+        port_tokens = tokens[nxt:]
+        if proto_span in _ICMP_SPANS and port_tokens and [tok.lower() for tok in port_tokens] != ["any"]:
+            raise ValueError(f"line {lineno}: unsupported port clause on ICMP rule")
+        port = parse_port(port_tokens)
 
         rules.append(
             make_rule(

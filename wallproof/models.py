@@ -97,6 +97,14 @@ def validate_max_states(max_states: int) -> int:
     return val
 
 
+def validate_af(af: int) -> int:
+    """Validate that an IP address family is explicitly 4 (IPv4) or 6 (IPv6)."""
+    val = require_strict_int(af, "af")
+    if val not in {4, 6}:
+        raise ValueError(f"unsupported IP family: {val} (expected 4 or 6)")
+    return val
+
+
 def tick(budget: list[int]) -> None:
     """Consume one internal FDD state or fail closed with BudgetExceeded."""
     budget[0] -= 1

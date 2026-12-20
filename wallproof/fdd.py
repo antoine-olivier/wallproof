@@ -23,6 +23,7 @@ from .models import (
     Span,
     require_strict_bool,
     tick,
+    validate_af,
     validate_max_states,
 )
 
@@ -31,12 +32,11 @@ WitnessTuple = tuple[int, int, int, int, int, int]
 
 def family_rules(rules: list[Rule], af: int) -> list[FamilyRule]:
     """Filter rules active for IPv4 (4) or IPv6 (6) and materialize full-domain IP spans."""
-    if af not in {4, 6}:
-        raise ValueError(f"unsupported IP family: {af}")
-    hi = 1 << (32 if af == 4 else 128)
+    af_val = validate_af(af)
+    hi = 1 << (32 if af_val == 4 else 128)
     result: list[FamilyRule] = []
     for rid, allow, fam, (proto, port, src, dst) in rules:
-        if fam in {0, af}:
+        if fam in {0, af_val}:
             result.append((rid, allow, (proto, port, src or (0, hi), dst or (0, hi))))
     return result
 
@@ -117,9 +117,10 @@ def diff_family(
     BudgetExceeded errors during box collection.
     """
     state_limit = validate_max_states(max_states)
+    af_val = validate_af(af)
     require_strict_bool(def_a, "def_a")
     require_strict_bool(def_b, "def_b")
-    hi = 1 << (32 if af == 4 else 128)
+    hi = 1 << (32 if af_val == 4 else 128)
     bounds = (256, 65536, hi, hi)
     unit_vol = [256 * 65536 * hi * hi, 65536 * hi * hi, hi * hi, hi, 1]
     full_box: FullBox4D = ((0, 256), (0, 65536), (0, hi), (0, hi))
@@ -214,7 +215,7 @@ def diff_family(
     collect(0, root_a, root_b, ())
 
     return {
-        "af": af,
+        "af": af_val,
         "leaked": leaked,
         "tightened": tightened,
         "leak_witness": w_leak,
@@ -232,6 +233,7 @@ def shadow_family(rules: list[FamilyRule], af: int, max_states: int = 100000) ->
     exact subset of earlier rules that actually win at least one sub-box.
     """
     state_limit = validate_max_states(max_states)
+    af_val = validate_af(af)
     intervals = [[rule[2][dim] for rule in rules] for dim in range(4)]
     budget = [state_limit]
     dead: list[dict[str, Any]] = []
@@ -270,7 +272,7 @@ def shadow_family(rules: list[FamilyRule], af: int, max_states: int = 100000) ->
         if is_covered:
             covering_rules = [rules[i] for i in range(idx) if used_mask & (1 << i)]
             dead.append({
-                "af": af,
+                "af": af_val,
                 "rule": rid,
                 "action": "ALLOW" if allow else "DENY",
                 "cooperative": len(covering_rules) > 1,
