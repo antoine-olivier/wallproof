@@ -7,7 +7,7 @@ import tokenize
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SRC = REPO_ROOT / "aclproof.py"
+SRC = REPO_ROOT / "wallproof.py"
 MAX_SPRINT_LINES = 290
 OFFICIAL_HARD_LIMIT = 300
 LINE_WRAP_WIDTH = 120

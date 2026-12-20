@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ==============================================================================
-# aclproof - Exact IPv4/IPv6 firewall equivalence, shadowing & invariant prover.
+# wallproof - Exact IPv4/IPv6 firewall equivalence, shadowing & invariant prover.
 #
 # Standard library only (0 external dependencies). Core architecture:
 #   1. Parsers  : Cisco IOS Extended ACLs (contiguous inverted wildcards), AWS
@@ -312,7 +312,7 @@ def render_svg(rep, path, shadows=()):
     pathlib.Path(path).write_text("\n".join([
         f'<svg xmlns="http://www.w3.org/2000/svg" width="860" height="{h}" viewBox="0 0 860 {h}">',
         rc(0, 0, 860, h, "#0f172a", 12), '<g font-family="Consolas,Menlo,monospace" font-size="12">',
-        tx(24, 34, "aclproof — Exact 4D Firewall Equivalence Map", "#f8fafc", 'font-size="18" font-weight="bold"'),
+        tx(24, 34, "wallproof — Exact 4D Firewall Equivalence Map", "#f8fafc", 'font-size="18" font-weight="bold"'),
         tx(24, 56, "2D Matrix: Source CIDR x Port/Proto | LEAK = DENY->ALLOW | TIGHT = ALLOW->DENY", "#94a3b8"),
         rc(668, 14, 168, 30, pill, 6), tx(752, 34, rep["verdict"], "#0f172a", mid),
         *grid, rc(24, cy, 812, ch, "#1e293b", 8), rc(24, cy, 5, ch, pill, 2),
@@ -363,7 +363,7 @@ def run_verify(rules, specs, def_allow=False, max_states=100000):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="aclproof")
+    ap = argparse.ArgumentParser(prog="wallproof")
     for f, k in [("cmd", dict(choices=["diff", "shadow", "verify", "demo"])), ("files", dict(nargs="*")), ("--svg", {}),
                  ("--default", dict(choices=["deny", "allow"], default="deny")), ("--json", dict(action="store_true")),
                  ("--egress", dict(action="store_true")), ("--max-states", dict(type=int, default=100000))]:

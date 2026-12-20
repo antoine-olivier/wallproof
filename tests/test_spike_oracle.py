@@ -7,7 +7,7 @@ import time
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-import aclproof
+import wallproof
 
 
 def eval_linear(rules, pkt, default_allow):
@@ -57,7 +57,7 @@ class DifferentialOracleAndSpikeTests(unittest.TestCase):
             if trial % 5 == 0:
                 rb = list(ra)  # Force exact equivalence cases too
 
-            res = aclproof.diff_family(ra, rb, False, False, 4, max_states=100000)
+            res = wallproof.diff_family(ra, rb, False, False, 4, max_states=100000)
 
             brute_leaked = 0
             brute_tight = 0
@@ -99,7 +99,7 @@ class DifferentialOracleAndSpikeTests(unittest.TestCase):
 
             # Verify shadow_family against brute force on ra for first 40 trials
             if trial < 40:
-                sh = aclproof.shadow_family(ra, 4, max_states=100000)
+                sh = wallproof.shadow_family(ra, 4, max_states=100000)
                 sh_map = {f["rule"]: f for f in sh}
                 hit_by_rule = [False] * len(ra)
                 covers_by_rule = [set() for _ in range(len(ra))]
@@ -131,8 +131,8 @@ class DifferentialOracleAndSpikeTests(unittest.TestCase):
             "deny tcp 10.0.0.128/25 any 443",
             "deny tcp 10.0.0.0/24 any 443",
         ])
-        rules = aclproof.parse_policy(acl_a)
-        sh = aclproof.run_shadow(rules)
+        rules = wallproof.parse_policy(acl_a)
+        sh = wallproof.run_shadow(rules)
         self.assertEqual(len(sh), 1)
         self.assertEqual(sh[0]["rule"], "#3")
         self.assertEqual(sh[0]["shadowed_by"], ["#1", "#2"])
@@ -141,11 +141,11 @@ class DifferentialOracleAndSpikeTests(unittest.TestCase):
 
         # Single /32 on single port leak hidden among 150 rules
         base_lines = [f"allow tcp 10.{i // 16}.{i % 16}.0/24 172.16.0.0/24 {1000 + i}" for i in range(150)]
-        old_rules = aclproof.parse_policy("\n".join(base_lines))
+        old_rules = wallproof.parse_policy("\n".join(base_lines))
         new_lines = list(base_lines)
         new_lines.insert(75, "allow tcp 10.4.12.5/32 172.16.0.9/32 8443")
-        new_rules = aclproof.parse_policy("\n".join(new_lines))
-        rep = aclproof.run_diff(old_rules, new_rules)
+        new_rules = wallproof.parse_policy("\n".join(new_lines))
+        rep = wallproof.run_diff(old_rules, new_rules)
         self.assertEqual(rep["verdict"], "NOT_EQUIVALENT")
         self.assertEqual(rep["families"][0]["leaked"], 1)
         self.assertEqual(rep["families"][0]["leak_info"]["packet"], "10.4.12.5 -> 172.16.0.9:8443/tcp")
@@ -160,16 +160,16 @@ class DifferentialOracleAndSpikeTests(unittest.TestCase):
         allow tcp 10.4.12.0/24 172.16.0.9/32 443
         deny any any any any
         """
-        rep = aclproof.run_diff(aclproof.parse_policy(cisco), aclproof.parse_policy(compact))
+        rep = wallproof.run_diff(wallproof.parse_policy(cisco), wallproof.parse_policy(compact))
         self.assertEqual(rep["verdict"], "EQUIVALENT")
 
         # Non-contiguous Cisco wildcard MUST be rejected
         with self.assertRaises(ValueError):
-            aclproof.parse_policy("permit ip 10.0.0.0 0.0.255.0 any")
+            wallproof.parse_policy("permit ip 10.0.0.0 0.0.255.0 any")
 
         # Stateful Cisco clause MUST be rejected
         with self.assertRaises(ValueError):
-            aclproof.parse_policy("permit tcp any any eq 443 established")
+            wallproof.parse_policy("permit tcp any any eq 443 established")
 
         # AWS NACL ordering + ingress/egress separation
         nacl = json.dumps({
@@ -182,19 +182,19 @@ class DifferentialOracleAndSpikeTests(unittest.TestCase):
                  "CidrBlock": "0.0.0.0/0"},
             ]
         })
-        nacl_rules = aclproof.parse_policy(nacl, egress=False)
+        nacl_rules = wallproof.parse_policy(nacl, egress=False)
         self.assertEqual([r[0] for r in nacl_rules], ["NACL#100", "NACL#200"])
 
         # AWS SG dynamic UserIdGroupPairs MUST be rejected
         bad_sg = json.dumps({"IpPermissions": [{"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443,
                                                 "UserIdGroupPairs": [{"GroupId": "sg-1234"}]}]})
         with self.assertRaises(ValueError):
-            aclproof.parse_policy(bad_sg)
+            wallproof.parse_policy(bad_sg)
 
         # Dual-stack IPv4 + IPv6 isolation
-        v6_a = aclproof.parse_policy("allow tcp 2001:db8:1::/48 any6 443\nallow tcp 10.0.0.0/24 any4 443")
-        v6_b = aclproof.parse_policy("allow tcp 2001:db8:1::/48 any6 443\nallow tcp 2001:db8:2::1/128 2001:db8:9::1/128 8443\nallow tcp 10.0.0.0/24 any4 443")
-        rep_v6 = aclproof.run_diff(v6_a, v6_b)
+        v6_a = wallproof.parse_policy("allow tcp 2001:db8:1::/48 any6 443\nallow tcp 10.0.0.0/24 any4 443")
+        v6_b = wallproof.parse_policy("allow tcp 2001:db8:1::/48 any6 443\nallow tcp 2001:db8:2::1/128 2001:db8:9::1/128 8443\nallow tcp 10.0.0.0/24 any4 443")
+        rep_v6 = wallproof.run_diff(v6_a, v6_b)
         self.assertEqual(rep_v6["families"][0]["leaked"], 0)
         self.assertEqual(rep_v6["families"][1]["af"], 6)
         self.assertEqual(rep_v6["families"][1]["leaked"], 1)
@@ -214,19 +214,19 @@ class DifferentialOracleAndSpikeTests(unittest.TestCase):
         lines_b = list(lines_a)
         lines_b[120] = "allow tcp 10.99.99.0/30 172.16.0.9/32 8443"
 
-        ra = aclproof.parse_policy("\n".join(lines_a))
-        rb = aclproof.parse_policy("\n".join(lines_b))
+        ra = wallproof.parse_policy("\n".join(lines_a))
+        rb = wallproof.parse_policy("\n".join(lines_b))
         t0 = time.perf_counter()
-        rep = aclproof.run_diff(ra, rb)
-        sh = aclproof.run_shadow(ra)
+        rep = wallproof.run_diff(ra, rb)
+        sh = wallproof.run_shadow(ra)
         dt = time.perf_counter() - t0
         print(f"[BENCH] 250 dual-stack rules diff+shadow: {dt:.3f}s (states v4={rep['families'][0]['states']}, v6={rep['families'][1]['states']}, shadowed={len(sh)})")
         self.assertLess(dt, 1.5, f"Benchmark exceeded 1.5s kill threshold: {dt:.3f}s")
         self.assertEqual(rep["verdict"], "NOT_EQUIVALENT")
 
         # BudgetExceeded guard test on adversarial policy with tiny budget
-        with self.assertRaises(aclproof.BudgetExceeded):
-            aclproof.run_diff(ra, rb, max_states=5)
+        with self.assertRaises(wallproof.BudgetExceeded):
+            wallproof.run_diff(ra, rb, max_states=5)
 
     def test_cli_demo_svg_and_determinism(self) -> None:
         import io, pathlib, tempfile
@@ -236,9 +236,9 @@ class DifferentialOracleAndSpikeTests(unittest.TestCase):
             svg2 = pathlib.Path(td) / "map2.svg"
             b1, b2 = io.StringIO(), io.StringIO()
             with redirect_stdout(b1):
-                rc1 = aclproof.main(["demo", "--json", "--svg", str(svg1)])
+                rc1 = wallproof.main(["demo", "--json", "--svg", str(svg1)])
             with redirect_stdout(b2):
-                rc2 = aclproof.main(["demo", "--json", "--svg", str(svg2)])
+                rc2 = wallproof.main(["demo", "--json", "--svg", str(svg2)])
             self.assertEqual((rc1, rc2), (1, 1))
             self.assertEqual(b1.getvalue(), b2.getvalue())
             self.assertEqual(svg1.read_bytes(), svg2.read_bytes())

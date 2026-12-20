@@ -1,10 +1,10 @@
-# aclproof
+# wallproof
 
 **Prove two firewall tables match or show the exact leaked packet.**
 
-![aclproof 10-second offline demo](docs/demo.gif)
+![wallproof 10-second offline demo](docs/demo.gif)
 
-`aclproof` is a 290-line, zero-dependency, offline Python standard-library firewall verifier for Code Olympics Winter Championship 2026 in the Sprint lane.
+`wallproof` is a 290-line, zero-dependency, offline Python standard-library firewall verifier for Code Olympics Winter Championship 2026 in the Sprint lane.
 
 It proves whether two firewall tables make the exact same allow or deny decision for every IPv4 and IPv6 packet. It also checks formal security invariants, finds cooperatively shadowed dead rules, and renders a deterministic 2D leak map.
 
@@ -15,7 +15,7 @@ It proves whether two firewall tables make the exact same allow or deny decision
 You only need Python 3.10 or newer. No package install, no network access, no containers, and no external solver are required.
 
 ```bash
-python aclproof.py demo --svg demo_diff_map.svg
+python wallproof.py demo --svg demo_diff_map.svg
 ```
 
 This runs in about 15 ms on the bundled Cisco edge refactor fixtures:
@@ -29,7 +29,7 @@ Verdict: NOT_EQUIVALENT
   DEAD #70 (DENY) <- ['#50', '#60']
 ```
 
-![aclproof 2D Firewall Equivalence Map](docs/demo_diff_map.svg)
+![wallproof 2D Firewall Equivalence Map](docs/demo_diff_map.svg)
 
 Run the full 96-test verification suite in one command. It executes the Sprint budget guard, 445 brute-forced random worlds over 1.15 million packets, and hostile parser checks in ~3.6 s:
 
@@ -46,8 +46,8 @@ python -m unittest discover -s tests -v
 Verify formal must-deny and must-allow security invariants against any firewall table:
 
 ```bash
-python aclproof.py verify fixtures/demo_cisco_old.txt fixtures/demo_invariants.txt
-python aclproof.py verify fixtures/demo_cisco_new.txt fixtures/demo_invariants.txt
+python wallproof.py verify fixtures/demo_cisco_old.txt fixtures/demo_invariants.txt
+python wallproof.py verify fixtures/demo_cisco_new.txt fixtures/demo_invariants.txt
 ```
 
 The original table passes all invariants. The refactored table fails with exact counterexample packets for both the port 8443 leak and the broken SSH reachability.
@@ -57,7 +57,7 @@ The original table passes all invariants. The refactored table fails with exact 
 Prove that a cloud Security Group file matches an equivalent Cisco extended table across both IPv4 and IPv6:
 
 ```bash
-python aclproof.py diff fixtures/demo_aws_sg.json fixtures/demo_cisco_equiv_sg.txt
+python wallproof.py diff fixtures/demo_aws_sg.json fixtures/demo_cisco_equiv_sg.txt
 ```
 
 ```text
@@ -71,14 +71,14 @@ Verdict: EQUIVALENT
 Catch a single leaked IPv6 host on port 8443 or an egress port expansion:
 
 ```bash
-python aclproof.py diff fixtures/demo_aws_nacl_old.json fixtures/demo_aws_nacl_new.json
-python aclproof.py diff fixtures/demo_aws_nacl_old.json fixtures/demo_aws_nacl_new.json --egress
+python wallproof.py diff fixtures/demo_aws_nacl_old.json fixtures/demo_aws_nacl_new.json
+python wallproof.py diff fixtures/demo_aws_nacl_old.json fixtures/demo_aws_nacl_new.json --egress
 ```
 
 ### Cooperative Shadowing Detection
 
 ```bash
-python aclproof.py shadow fixtures/demo_cisco_old.txt --json
+python wallproof.py shadow fixtures/demo_cisco_old.txt --json
 ```
 
 Rule `#70` is completely unreachable. Neither `#50` nor `#60` covers `#70` alone, yet together they partition its entire `/24` range and `#50` contradicts its deny action.
@@ -87,13 +87,13 @@ Rule `#70` is completely unreachable. Neither `#50` nor `#60` covers `#70` alone
 
 ## How 290 Lines Work Under the Hood
 
-Packet sampling can miss a single leaked `/32` or `/128` host. External solvers require heavy runtimes. Instead, `aclproof` evaluates an exact 4D memoized Firewall Decision Diagram over protocol, destination port, source address, and destination address:
+Packet sampling can miss a single leaked `/32` or `/128` host. External solvers require heavy runtimes. Instead, `wallproof` evaluates an exact 4D memoized Firewall Decision Diagram over protocol, destination port, source address, and destination address:
 
 1. **Axis Sweep-Line** — `sweep_events` splits each dimension only at active rule endpoints. That turns $2^{128}$ IPv6 addresses into $O(N)$ atomic spans.
 2. **Wildcard Priority Pruning** — `prune` uses precomputed suffix masks to strip lower-priority rules behind an active wildcard via `mask & (((wm & -wm) << 1) - 1)`.
 3. **Leaf-Free Bounded Memo** — `solve_node` caches only internal FDD states via `@lru_cache`, bounded by `--max-states`. Leaves bypass the cache so they never evict internal states.
 4. **Cooperative Shadowing and Invariants** — `shadow_family` checks full 4D coverage across active families. `run_verify` proves security invariants by exact reduction to `diff([Q] + P, P)`.
-5. **Fail-Closed Budget Guard** — `--max-states` defaults to `100000`. On adversarial state-explosion policies, `aclproof` stops cleanly with exit code `3` instead of hanging or claiming equivalence.
+5. **Fail-Closed Budget Guard** — `--max-states` defaults to `100000`. On adversarial state-explosion policies, `wallproof` stops cleanly with exit code `3` instead of hanging or claiming equivalence.
 
 ### Sprint Discipline Budget
 
@@ -101,7 +101,7 @@ Verified automatically by `tests/test_sprint_budget.py`:
 
 | Metric | Measured | Sprint Limit |
 | :--- | :--- | :--- |
-| Source lines in `aclproof.py` | **290** | `<= 300`, target `<= 290` |
+| Source lines in `wallproof.py` | **290** | `<= 300`, target `<= 290` |
 | Weighted lines at 120 chars | **290**, max 120 chars | `<= 300` |
 | External dependencies | **0**, stdlib only | Stdlib only |
 | Semicolons, `eval`, or `exec` | **0** | Clean readable code |
@@ -111,10 +111,10 @@ Verified automatically by `tests/test_sprint_budget.py`:
 ## Commands and Exit Codes
 
 ```text
-python aclproof.py demo [--json] [--svg OUT.svg] [--max-states N]
-python aclproof.py diff OLD NEW [--default deny|allow] [--egress] [--json] [--svg OUT.svg] [--max-states N]
-python aclproof.py verify POLICY SPECS [--default deny|allow] [--egress] [--json] [--max-states N]
-python aclproof.py shadow POLICY [--egress] [--json] [--max-states N]
+python wallproof.py demo [--json] [--svg OUT.svg] [--max-states N]
+python wallproof.py diff OLD NEW [--default deny|allow] [--egress] [--json] [--svg OUT.svg] [--max-states N]
+python wallproof.py verify POLICY SPECS [--default deny|allow] [--egress] [--json] [--max-states N]
+python wallproof.py shadow POLICY [--egress] [--json] [--max-states N]
 ```
 
 | Exit Code | Meaning |
@@ -140,7 +140,7 @@ Every item below has automated test coverage in `tests/`:
 
 ## Explicit Non-Goals
 
-`aclproof` models stateless 4-tuple filters only. It exits with code `2` and raises `ValueError` instead of producing an unsound proof on any of these constructs:
+`wallproof` models stateless 4-tuple filters only. It exits with code `2` and raises `ValueError` instead of producing an unsound proof on any of these constructs:
 
 - **Non-contiguous Cisco wildcards** — Masks such as `0.0.255.0`, `0.0.0.2`, or `128.0.0.0` are rejected.
 - **Stateful or option clauses** — `established`, `reflect`, `time-range`, `neq`, `dscp`, `tos`, `fragments`, source-port clauses, and Cisco standard tables without protocol or destination are rejected.
@@ -154,7 +154,7 @@ Every item below has automated test coverage in `tests/`:
 
 AI coding assistants helped with ideation, independent adversarial review, and test suite expansion.
 
-The author directly reviewed every line of `aclproof.py` and verified it against brute-force oracles across 445 random worlds. The author can explain the 4D sweep-line engine, bitmask wildcard pruning, leaf-free memoization, invariant reduction, contiguous wildcard check, and vector map renderer in full.
+The author directly reviewed every line of `wallproof.py` and verified it against brute-force oracles across 445 random worlds. The author can explain the 4D sweep-line engine, bitmask wildcard pruning, leaf-free memoization, invariant reduction, contiguous wildcard check, and vector map renderer in full.
 
 ## License
 
