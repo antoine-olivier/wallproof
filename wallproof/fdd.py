@@ -16,12 +16,14 @@ import functools
 from typing import Any, Iterator
 
 from .models import (
+    L4_PORT_SPANS,
     MAX_COLLECT_BOXES,
     BudgetExceeded,
     FamilyRule,
     FullBox4D,
     Rule,
     Span,
+    _validate_rule_id,
     require_strict_bool,
     tick,
     validate_af,
@@ -181,16 +183,51 @@ def sweep_events(
     }
 
 
+def _validate_prep_inputs(rules: Any, box: Any) -> None:
+    """Validate direct public `prep_policy(rules, box)` calls strictly (bounds, bools, rule IDs)."""
+    if not isinstance(rules, (list, tuple)):
+        raise ValueError(f"expected family rule sequence, got {type(rules).__name__}")
+    if type(box) is not tuple or len(box) != 4:
+        raise ValueError(f"expected 4D box tuple, got {box!r}")
+    max_limits = (256, 65536, 1 << 128, 1 << 128)
+    for dim, span in enumerate(box):
+        if type(span) is not tuple or len(span) != 2:
+            raise ValueError(f"invalid box span on dim {dim}: {span!r}")
+        blo, bhi = span
+        if type(blo) is not int or type(bhi) is not int or not 0 <= blo < bhi <= max_limits[dim]:
+            raise ValueError(f"invalid half-open box span ({blo!r}, {bhi!r}) on dim {dim}")
+    for idx, item in enumerate(rules):
+        if type(item) is not tuple or len(item) != 3:
+            raise ValueError(f"rule[{idx}]: expected 3-tuple (id, allow, box)")
+        rid, allow, rbox = item
+        _validate_rule_id(rid, f"rule[{idx}]")
+        if type(allow) is not bool:
+            raise ValueError(f"rule {rid}: allow must be strict bool, got {type(allow).__name__}")
+        if type(rbox) is not tuple or len(rbox) != 4:
+            raise ValueError(f"rule {rid}: expected 4D box tuple")
+        for dim, span in enumerate(rbox):
+            if type(span) is not tuple or len(span) != 2:
+                raise ValueError(f"rule {rid}: invalid span on dim {dim}: {span!r}")
+            rlo, rhi = span
+            if type(rlo) is not int or type(rhi) is not int or not 0 <= rlo < rhi <= max_limits[dim]:
+                raise ValueError(f"rule {rid}: invalid half-open span ({rlo!r}, {rhi!r}) on dim {dim}")
+        if rbox[1] != (0, 65536) and rbox[0] not in L4_PORT_SPANS:
+            raise ValueError(f"rule {rid}: destination ports are only valid for TCP/UDP")
+
+
 def prep_policy(
     rules: list[FamilyRule],
     box: FullBox4D,
     work_budget: list[int] | None = None,
+    _validated: bool = False,
 ) -> tuple[list[list[Span]], int, list[int]]:
     """Precompute per-axis intervals, the allow bitmask, and suffix-wildcard masks in O(N) time.
 
     Bit i is set in `wild[dim]` iff rule i completely covers `box[k]` for every axis k >= dim.
     At dim == 4 (past the last axis), every rule vacuously covers the empty suffix.
     """
+    if not _validated:
+        _validate_prep_inputs(rules, box)
     n_rules = len(rules)
     if work_budget is not None:
         if n_rules:
@@ -253,8 +290,10 @@ def diff_family(
     leak_truncated = False
     tight_truncated = False
 
-    iv_a, act_a, wild_a = prep_policy(rules_a, full_box, work_budget)
-    iv_b, act_b, wild_b = _prepped_b if _prepped_b is not None else prep_policy(rules_b, full_box, work_budget)
+    iv_a, act_a, wild_a = prep_policy(rules_a, full_box, work_budget, _validated=True)
+    iv_b, act_b, wild_b = (
+        _prepped_b if _prepped_b is not None else prep_policy(rules_b, full_box, work_budget, _validated=True)
+    )
 
     def is_leaf(dim: int, mask_a: int, mask_b: int) -> bool:
         return mask_a == (mask_a & wild_a[dim]) and mask_b == (mask_b & wild_b[dim])
@@ -517,13 +556,16 @@ def shadow_family(rules: list[FamilyRule], af: int, max_states: int = 100000) ->
             work_budget[0] -= cover_count
             if work_budget[0] < 0:
                 raise BudgetExceeded()
-            covering_rules = [rules[cidx] for cidx in _iter_set_bits(used_mask)]
+            covering_indices = list(_iter_set_bits(used_mask))
+            covering_rules = [rules[cidx] for cidx in covering_indices]
             dead.append({
                 "af": af_val,
                 "rule": rid,
+                "rule_index": idx,
                 "action": "ALLOW" if allow else "DENY",
                 "cooperative": len(covering_rules) > 1,
                 "shadowed_by": [rule[0] for rule in covering_rules],
+                "shadowed_by_indices": covering_indices,
                 "contradictory": any(rule[1] != allow for rule in covering_rules),
             })
     return dead

@@ -43,7 +43,7 @@ def _svg_rect(x: int, y: int, width: int, height: int, fill: str, rx: int = 5) -
     return f'<rect x="{x}" y="{y}" width="{width}" height="{height}" rx="{rx}" fill="{fill}"/>'
 
 
-_XML_ILLEGAL_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+_XML_ILLEGAL_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]")
 
 
 def _clip_middle(text: str, limit: int) -> str:
@@ -110,7 +110,8 @@ def _disambiguate_labels(raw_labels: list[str], limit: int) -> list[str]:
 
 
 def _svg_text(x: int, y: int, body: str, fill: str = "#e2e8f0", extra: str = "") -> str:
-    safe_body = _XML_ILLEGAL_CTRL.sub("", body)[:100]
+    normalized = body.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    safe_body = _XML_ILLEGAL_CTRL.sub("", normalized)[:100]
     return f'<text x="{x}" y="{y}" fill="{fill}" {extra}>{html.escape(safe_body)}</text>'
 
 

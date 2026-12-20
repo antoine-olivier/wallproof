@@ -18,7 +18,8 @@ SARIF_VERSION = "2.1.0"
 TOOL_NAME = "wallproof"
 TOOL_VERSION = VERSION
 TOOL_URI = "https://github.com/antoine-olivier/wallproof"
-_IPT_LINE_RE = re.compile(r"IPT#(\d+)(?:\.\d+)?$")
+_IPT_LINE_RE = re.compile(r"^IPT#(\d+)(?:\.\d+)?$")
+_IPT_MULTIPORT_RE = re.compile(r"^IPT#(\d+)\.(\d+)$")
 
 _RULES_CATALOG: list[dict[str, Any]] = [
     {
@@ -207,6 +208,7 @@ def build_sarif(
         kind = "contradictory" if item["contradictory"] else "redundant"
         level = "warning" if item["contradictory"] else "note"
         line_no = _extract_ipt_line(item["rule"])
+        is_multiport_sub = bool(_IPT_MULTIPORT_RE.match(item["rule"]))
         props: dict[str, Any] = {
             "rule": item["rule"],
             "action": item["action"],
@@ -214,19 +216,23 @@ def build_sarif(
             "contradictory": item["contradictory"],
             "shadowed_by": item["shadowed_by"],
         }
+        if is_multiport_sub:
+            props["multiport_subrule"] = True
         if "rule_index" in item:
             props["rule_index"] = item["rule_index"]
         if "shadowed_by_indices" in item:
             props["shadowed_by_indices"] = item["shadowed_by_indices"]
+        rule_label = (
+            f"multiport sub-rule {item['rule']} ({item['action']}, partial match on line {line_no})"
+            if is_multiport_sub
+            else f"rule {item['rule']} ({item['action']})"
+        )
         results.append({
             "ruleId": "WP004",
             "ruleIndex": 3,
             "level": level,
             "message": {
-                "text": (
-                    f"Dead {kind} rule {item['rule']} ({item['action']}) "
-                    f"shadowed by {item['shadowed_by']}"
-                )
+                "text": f"Dead {kind} {rule_label} shadowed by {item['shadowed_by']}"
             },
             "locations": _artifact_location(shadow_uri, line_no),
             "properties": copy.deepcopy(props),

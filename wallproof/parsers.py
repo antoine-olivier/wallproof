@@ -84,6 +84,17 @@ _AWS_SG_PAIR_KEYS: frozenset[str] = frozenset({
     "Description",
 })
 _AWS_SG_PREFIX_KEYS: frozenset[str] = frozenset({"PrefixListId", "Description"})
+_AWS_TAG_KEYS: frozenset[str] = frozenset({"Key", "Value"})
+_AWS_ASSOC_KEYS: frozenset[str] = frozenset({"NetworkAclAssociationId", "NetworkAclId", "SubnetId"})
+_AWS_STR_META_KEYS: frozenset[str] = frozenset({
+    "NetworkAclId",
+    "VpcId",
+    "OwnerId",
+    "GroupId",
+    "GroupName",
+    "Description",
+    "SecurityGroupArn",
+})
 
 
 def net_range(
@@ -180,7 +191,13 @@ def parse_port(tokens: list[str], cisco_only: bool = False, proto: Span | None =
         if cisco_only:
             raise ValueError("Cisco IOS rules do not accept trailing 'any' port tokens")
         return (0, 65536)
-    if proto is not None and (type(proto) is not tuple or proto not in L4_PORT_SPANS):
+    if proto is not None and (
+        type(proto) is not tuple
+        or len(proto) != 2
+        or type(proto[0]) is not int
+        or type(proto[1]) is not int
+        or proto not in L4_PORT_SPANS
+    ):
         raise ValueError("destination ports are only valid for TCP/UDP")
 
     op = tokens[0].lower()
@@ -467,7 +484,7 @@ def _parse_aws_sg(perms: list[Any], egress: bool, allow_dynamic_refs: bool = Fal
             raise ValueError(f"AWS SG permission #{perm_idx} contains unknown or misplaced key(s): {keys_str}")
         has_dyn_ref = False
         for dyn_key in ("UserIdGroupPairs", "PrefixListIds"):
-            if dyn_key in perm and perm[dyn_key] is not None:
+            if dyn_key in perm:
                 if not isinstance(perm[dyn_key], list):
                     raise ValueError(f"AWS SG {dyn_key} must be a list")
                 if perm[dyn_key]:
@@ -541,6 +558,39 @@ def _parse_aws_sg(perms: list[Any], egress: bool, allow_dynamic_refs: bool = Fal
     return rules
 
 
+def _validate_aws_metadata(doc: dict[str, Any], is_nacl: bool) -> None:
+    """Validate optional EC2 metadata containers so malformed Tags/Associations never pass silently."""
+    for key in _AWS_STR_META_KEYS:
+        if key in doc and not isinstance(doc[key], str):
+            raise ValueError(f"AWS metadata field '{key}' must be a string")
+    if is_nacl and "IsDefault" in doc:
+        require_strict_bool(doc["IsDefault"], "IsDefault")
+    if "Tags" in doc:
+        tags = doc["Tags"]
+        if not isinstance(tags, list):
+            raise ValueError("AWS Tags must be a list")
+        for tag in tags:
+            if not isinstance(tag, dict) or not tag:
+                raise ValueError("AWS Tags entry must be a non-empty JSON object")
+            extra_tag = sorted(set(tag.keys()) - _AWS_TAG_KEYS)
+            if extra_tag:
+                raise ValueError(f"AWS Tags entry contains unsupported key(s): {', '.join(extra_tag)}")
+            if "Key" not in tag or any(not isinstance(v, str) for v in tag.values()):
+                raise ValueError("AWS Tags entry requires string Key/Value fields")
+    if is_nacl and "Associations" in doc:
+        assocs = doc["Associations"]
+        if not isinstance(assocs, list):
+            raise ValueError("AWS NACL Associations must be a list")
+        for assoc in assocs:
+            if not isinstance(assoc, dict) or not assoc:
+                raise ValueError("AWS NACL Associations entry must be a non-empty JSON object")
+            extra_assoc = sorted(set(assoc.keys()) - _AWS_ASSOC_KEYS)
+            if extra_assoc:
+                raise ValueError(f"AWS NACL Associations entry contains unsupported key(s): {', '.join(extra_assoc)}")
+            if any(not isinstance(v, str) for v in assoc.values()):
+                raise ValueError("AWS NACL Associations entry fields must be strings")
+
+
 def parse_aws_json(doc: Any, egress: bool = False) -> list[Rule]:
     """Parse single-object AWS Network ACL or Security Group JSON; fail closed on malformed input."""
     eg = require_strict_bool(egress, "egress")
@@ -560,6 +610,8 @@ def parse_aws_json(doc: Any, egress: bool = False) -> list[Rule]:
                     raise ValueError(
                         f"ambiguous JSON mixing '{wrapper_kind}' wrapper with key(s): {', '.join(extra_top)}"
                     )
+                if "ResponseMetadata" in doc and not isinstance(doc["ResponseMetadata"], dict):
+                    raise ValueError("AWS ResponseMetadata must be a JSON object")
                 wrapped = doc[wrapper_kind]
                 if not isinstance(wrapped, list) or len(wrapped) != 1:
                     raise ValueError(f"{wrapper_kind} wrapper must contain exactly 1 object")
@@ -592,6 +644,7 @@ def parse_aws_json(doc: Any, egress: bool = False) -> list[Rule]:
                 )
             if not isinstance(doc["Entries"], list):
                 raise ValueError("AWS NACL Entries must be a list")
+            _validate_aws_metadata(doc, is_nacl=True)
             return _parse_aws_nacl(doc["Entries"], eg)
 
         if has_sg:
@@ -600,6 +653,7 @@ def parse_aws_json(doc: Any, egress: bool = False) -> list[Rule]:
                 raise ValueError(
                     f"ambiguous AWS SG JSON containing unsupported key(s): {', '.join(extra_sg_doc)}"
                 )
+            _validate_aws_metadata(doc, is_nacl=False)
             sg_key = "IpPermissionsEgress" if eg else "IpPermissions"
             other_sg_key = "IpPermissions" if eg else "IpPermissionsEgress"
             if sg_key not in doc:
@@ -768,7 +822,11 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
                 raise ValueError(f"line {lineno}: cannot mix bare or numbered rules with named Cisco access-lists")
             if lower[0] == "ip" and len(lower) == 4 and lower[2] == "extended":
                 acl_name = tokens[3]
-                if acl_name.isascii() and acl_name.isdigit():
+                if not acl_name.isascii():
+                    raise ValueError(f"line {lineno}: Cisco access-list name must be ASCII: {acl_name!r}")
+                if acl_name[0] in {"-", "+"} and acl_name[1:].isdigit():
+                    raise ValueError(f"line {lineno}: invalid signed numeric Cisco access-list ID: {acl_name!r}")
+                if acl_name.isdigit():
                     acl_num = _validate_cisco_id(acl_name, lineno, "extended access-list ID")
                     if not (100 <= acl_num <= 199 or 2000 <= acl_num <= 2699):
                         raise ValueError(
@@ -777,7 +835,11 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
                 hdr_af = 4
             elif lower[0] == "ipv6" and len(lower) == 3 and lower[2] not in {"standard", "extended"}:
                 acl_name = tokens[2]
-                if acl_name.isascii() and acl_name.isdigit():
+                if not acl_name.isascii():
+                    raise ValueError(f"line {lineno}: Cisco access-list name must be ASCII: {acl_name!r}")
+                if acl_name[0] in {"-", "+"} and acl_name[1:].isdigit():
+                    raise ValueError(f"line {lineno}: invalid signed numeric IPv6 access-list name: {acl_name!r}")
+                if acl_name.isdigit():
                     _validate_cisco_id(acl_name, lineno, "IPv6 access-list name")
                 hdr_af = 6
             else:
