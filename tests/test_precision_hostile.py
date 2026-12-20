@@ -1087,12 +1087,12 @@ class AlgebraicAndPropertyFuzzingTests(unittest.TestCase):
 
         # Reject non-AWS protocol wildcards, leading-zero AWS CIDR prefixes, and corrupted inactive SG direction
         bad_aws = [
-            {"Entries": [{"RuleNumber": 100, "Protocol": "ipv6", "RuleAction": "allow", "CidrBlock": "10.0.0.0/8"}]},
-            {"Entries": [{"RuleNumber": 100, "Protocol": "ip", "RuleAction": "allow", "CidrBlock": "10.0.0.0/8"}]},
-            {"Entries": [{"RuleNumber": 100, "Protocol": "any", "RuleAction": "allow", "CidrBlock": "10.0.0.0/8"}]},
-            {"Entries": [{"RuleNumber": 100, "Protocol": "all", "RuleAction": "allow", "CidrBlock": "10.0.0.0/8"}]},
-            {"Entries": [{"RuleNumber": 100, "Protocol": "6", "RuleAction": "allow", "CidrBlock": "10.0.0.0/08"}]},
-            {"Entries": [{"RuleNumber": 100, "Protocol": "6", "RuleAction": "allow", "CidrBlock": "0.0.0.0/00"}]},
+            {"Entries": [{"RuleNumber": 100, "Protocol": "ipv6", "RuleAction": "allow", "Egress": False, "CidrBlock": "10.0.0.0/8"}]},
+            {"Entries": [{"RuleNumber": 100, "Protocol": "ip", "RuleAction": "allow", "Egress": False, "CidrBlock": "10.0.0.0/8"}]},
+            {"Entries": [{"RuleNumber": 100, "Protocol": "any", "RuleAction": "allow", "Egress": False, "CidrBlock": "10.0.0.0/8"}]},
+            {"Entries": [{"RuleNumber": 100, "Protocol": "all", "RuleAction": "allow", "Egress": False, "CidrBlock": "10.0.0.0/8"}]},
+            {"Entries": [{"RuleNumber": 100, "Protocol": "6", "RuleAction": "allow", "Egress": False, "CidrBlock": "10.0.0.0/08", "PortRange": {"From": 80, "To": 80}}]},
+            {"Entries": [{"RuleNumber": 100, "Protocol": "6", "RuleAction": "allow", "Egress": False, "CidrBlock": "0.0.0.0/00", "PortRange": {"From": 80, "To": 80}}]},
             {"IpPermissions": [], "IpPermissionsEgress": "BOGUS"},
         ]
         for idx, doc in enumerate(bad_aws):
@@ -2322,6 +2322,81 @@ class AlgebraicAndPropertyFuzzingTests(unittest.TestCase):
         self.assertIn("partial match on line 5", mp_res["message"]["text"])
         self.assertTrue(mp_res["properties"]["multiport_subrule"])
 
+    def test_v9_p0_af0_ipt_policy_chain_comment_and_kelvin_ascii_rejected(self) -> None:
+        # P0-01: Forged IPT:INPUT:POLICY on an af=0 dual-stack rule must NEVER suppress a real shadow finding
+        r_af0 = wallproof.parse_policy("drop any any any\nallow any any any")
+        r_af0[1] = ("IPT:INPUT:POLICY", *r_af0[1][1:])
+        wallproof.validate_raw_rules(r_af0)
+        sh_af0 = wallproof.run_shadow(r_af0)
+        self.assertEqual(len(sh_af0), 1)
+        self.assertEqual(sh_af0[0]["rule"], "IPT:INPUT:POLICY")
+        self.assertTrue(sh_af0[0]["contradictory"])
+
+        # P1-01: Custom iptables chain named '--comment' or leading '-' cannot smuggle quoted flags
+        bad_chain_comment = '*filter\n:INPUT ACCEPT\n:--comment -\n-A --comment "-p" ipv6-icmp -j ACCEPT\nCOMMIT\n'
+        with self.assertRaises(ValueError):
+            wallproof.parse_policy(bad_chain_comment)
+        with self.assertRaises(ValueError):
+            wallproof.parse_iptables_save(bad_chain_comment)
+        bad_quoted_chain = '*filter\n:INPUT ACCEPT\n-A "INPUT" -p tcp --dport 80 -j ACCEPT\nCOMMIT\n'
+        with self.assertRaises(ValueError):
+            wallproof.parse_policy(bad_quoted_chain)
+
+        # P1-02: Unicode case-folding Kelvin sign (U+212A) fails closed in both policy parser and direct APIs
+        for bad_kelvin in (
+            "permit udp any any eq isa\u212amp\n",
+            "permit udp any any eq non500-isa\u212amp\n",
+            "allow udp any4 any4 isa\u212amp\n",
+        ):
+            with self.assertRaises(ValueError):
+                wallproof.parse_policy(bad_kelvin)
+        with self.assertRaises(ValueError):
+            wallproof.parse_port(["eq", "isa\u212amp"], True, (17, 18))
+        with self.assertRaises(ValueError):
+            wallproof.parse_proto("tc\u212a")
+
+    def test_v9_p2_direct_parser_types_sarif_exact_ipt_sg_desc_and_cli_strict_flags(self) -> None:
+        # P2-01: Direct parse_port and parse_addr reject non-sequence, non-str, and negative indices cleanly
+        for fn in (
+            lambda: wallproof.parse_port(None),  # type: ignore[arg-type]
+            lambda: wallproof.parse_port([80]),  # type: ignore[list-item]
+            lambda: wallproof.parse_port(["80"], cisco_only="yes"),  # type: ignore[arg-type]
+            lambda: wallproof.parse_addr(["any4"], -2),
+            lambda: wallproof.parse_addr(["any4"], -1),
+            lambda: wallproof.parse_addr([123], 0),  # type: ignore[list-item]
+        ):
+            with self.assertRaises(ValueError):
+                fn()
+
+        # P2-02: Free-form rule ID 'manual IPT#99' does not produce a synthetic SARIF region.startLine
+        s_doc = wallproof.build_sarif(
+            "shadow",
+            "x.acl",
+            [{
+                "af": 4, "rule": "manual IPT#99", "rule_index": 1, "action": "ALLOW",
+                "cooperative": False, "shadowed_by": ["#1"], "shadowed_by_indices": [0], "contradictory": True,
+            }],
+        )
+        self.assertNotIn("region", s_doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"])
+
+        # P2-03: AWS SG IpRanges / Ipv6Ranges Description must be str
+        for bad_desc in (
+            {"IpPermissions": [{"IpProtocol": "-1", "IpRanges": [{"CidrIp": "10.0.0.0/8", "Description": 12}]}]},
+            {"IpPermissions": [{"IpProtocol": "-1", "Ipv6Ranges": [{"CidrIpv6": "2001:db8::/32", "Description": 12}]}]},
+        ):
+            with self.assertRaises(ValueError):
+                wallproof.parse_aws_json(bad_desc)
+
+        # P2-04: CLI rejects abbreviated --ver and catches invalid --max-states even when overridden later
+        for bad_argv in (
+            ["diff", "absent_A", "absent_B", "--ver"],
+            ["demo", "--max-states", "0", "--max-states", "100"],
+        ):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    wallproof.main(bad_argv)
+                self.assertEqual(cm.exception.code, 2)
+
     def test_adversarial_parser_fuzzing_1500_mutated_inputs_never_crash_unhandled(self) -> None:
         rng = random.Random(2026)
         seeds = [
@@ -2350,6 +2425,8 @@ class AlgebraicAndPropertyFuzzingTests(unittest.TestCase):
                     cut = rng.randrange(len(chars) + 1)
                     chars = chars[:cut]
             mutated = "".join(chars)
+            if mutated == base:
+                mutated = base + rng.choice(alphabet)
             try:
                 parsed = wallproof.parse_policy(mutated, egress=rng.choice([False, True]))
                 self.assertIsInstance(parsed, list)

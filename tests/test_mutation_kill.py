@@ -1,7 +1,7 @@
 """Deterministic in-memory AST self-mutation testing suite (100% real-suite kill-rate gate).
 
 Verifies non-circular fault detection across wallproof's REAL test suite (zero private helpers):
-50 surgical semantic bugs are injected across ALL 8 production modules in memory (zero files
+52 surgical semantic bugs are injected across ALL 8 production modules in memory (zero files
 touched on disk), and every single mutant must be KILLED by real `unittest.TestCase` methods
 dynamically loaded from the main test suite (0 surviving mutants allowed).
 """
@@ -511,8 +511,37 @@ def _disable_ipt_non_comment_quote_guard(fn: ast.FunctionDef) -> bool:
     for node in ast.walk(fn):
         if isinstance(node, ast.For) and isinstance(node.iter, ast.Call):
             if isinstance(node.iter.func, ast.Name) and node.iter.func.id == "zip":
-                if any(isinstance(a, ast.Name) and a.id == "quoted" for a in node.iter.args):
+                if any(isinstance(n, ast.Name) and n.id == "quoted" for n in ast.walk(node.iter)):
                     node.body = [ast.Pass()]
+                    return True
+    return False
+
+
+def _disable_analysis_af0_ipt_policy_guard(fn: ast.FunctionDef) -> bool:
+    """Weaken `is_terminal_for_af` in `run_shadow` so forged af=0 IPT:INPUT:POLICY is skipped."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "is_terminal_for_af":
+                    if isinstance(node.value, ast.BoolOp) and len(node.value.values) >= 2:
+                        node.value = node.value.values[1]
+                        return True
+    return False
+
+
+def _disable_port_ascii_guard(fn: ast.FunctionDef) -> bool:
+    """Disable `not token.isascii()` guard in `_port_number` so Kelvin sign `isa\\u212amp` folds to isakmp."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            for idx, val in enumerate(node.values):
+                if (
+                    isinstance(val, ast.UnaryOp)
+                    and isinstance(val.op, ast.Not)
+                    and isinstance(val.operand, ast.Call)
+                    and isinstance(val.operand.func, ast.Attribute)
+                    and val.operand.func.attr == "isascii"
+                ):
+                    node.values[idx] = ast.Constant(value=False)
                     return True
     return False
 
@@ -581,7 +610,7 @@ def _disable_cli_chain_requires_iptables(fn: ast.FunctionDef) -> bool:
 
 class SelfMutationKillRateTests(unittest.TestCase):
     def test_surgical_ast_mutants_across_all_8_modules_killed_by_real_suite(self) -> None:
-        """Verify 50/50 injected semantic bugs across ALL 8 production modules are killed by real tests."""
+        """Verify 52/52 injected semantic bugs across ALL 8 production modules are killed by real tests."""
         mutants: list[
             tuple[
                 str,
@@ -802,6 +831,14 @@ class SelfMutationKillRateTests(unittest.TestCase):
              _disable_svg_crlf_normalize,
              "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
              "test_v8_p1_cisco_ascii_aws_meta_null_prep_policy_float_proto_svg_lf_and_sarif"),
+            ("M51_analysis_af0_ipt", mod_analysis, "analysis.py", "run_shadow",
+             _disable_analysis_af0_ipt_policy_guard,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_v9_p0_af0_ipt_policy_chain_comment_and_kelvin_ascii_rejected"),
+            ("M52_parsers_ascii_pt", mod_parsers, "parsers.py", "_port_number",
+             _disable_port_ascii_guard,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_v9_p0_af0_ipt_policy_chain_comment_and_kelvin_ascii_rejected"),
         ]
 
         covered_modules = {filename for _, _, filename, _, _, _, _, _ in mutants}
