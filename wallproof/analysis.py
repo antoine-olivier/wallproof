@@ -47,6 +47,8 @@ def fmt_witness(
     af_val = validate_af(af)
     require_strict_bool(def_a, "def_a")
     require_strict_bool(def_b, "def_b")
+    validate_family_rules(rules_a, af_val)
+    validate_family_rules(rules_b, af_val)
     if witness is None:
         return None
     if not isinstance(witness, tuple) or len(witness) != 6:
@@ -68,19 +70,27 @@ def fmt_witness(
     dst_str = f"[{IP[6](dst_int)}]" if (af_val == 6 and has_l4_port) else str(IP[af_val](dst_int))
     proto_str = PNAME.get(proto, str(proto))
 
+    def _matches_box(box: FullBox4D) -> bool:
+        rpr, rpt, rsrc, rdst = box
+        return (
+            rpr[0] <= proto < rpr[1]
+            and rpt[0] <= port < rpt[1]
+            and rsrc[0] <= src_int < rsrc[1]
+            and rdst[0] <= dst_int < rdst[1]
+        )
+
     def format_decision(rules: list[FamilyRule], idx: int, default_allow: bool) -> str:
-        if not isinstance(rules, (list, tuple)):
-            raise ValueError(f"expected family rule sequence for witness, got {type(rules).__name__}")
         if idx < -1 or idx >= len(rules):
             raise ValueError(f"witness rule index {idx} out of bounds for {len(rules)} rules")
+        prior_limit = idx if idx >= 0 else len(rules)
+        for prior_idx in range(prior_limit):
+            if _matches_box(rules[prior_idx][2]):
+                raise ValueError(
+                    f"witness index {idx} is shadowed by earlier matching rule {rules[prior_idx][0]}"
+                )
         if idx >= 0:
-            rid, allow, (rpr, rpt, rsrc, rdst) = rules[idx]
-            if not (
-                rpr[0] <= proto < rpr[1]
-                and rpt[0] <= port < rpt[1]
-                and rsrc[0] <= src_int < rsrc[1]
-                and rdst[0] <= dst_int < rdst[1]
-            ):
+            rid, allow, box = rules[idx]
+            if not _matches_box(box):
                 raise ValueError(f"witness packet does not match referenced rule {rid} at index {idx}")
         else:
             rid, allow = "(def)", default_allow

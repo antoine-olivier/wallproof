@@ -226,11 +226,11 @@ def _validate_rule_id(rid: Any, label: str) -> None:
 
 
 def _validate_icmp_family(proto: Span, fam: int, rid: str) -> None:
-    """Reject ICMPv4 on IPv6 and ICMPv6 on IPv4 across direct Python APIs."""
-    if proto == (1, 2) and fam == 6:
-        raise ValueError(f"rule {rid}: ICMPv4 protocol (1) is not valid in IPv6")
-    if proto == (58, 59) and fam == 4:
-        raise ValueError(f"rule {rid}: ICMPv6 protocol (58) is not valid in IPv4")
+    """Enforce strict IPv4 for ICMPv4 (1) and strict IPv6 for ICMPv6 (58), rejecting af=0 too."""
+    if proto == (1, 2) and fam != 4:
+        raise ValueError(f"rule {rid}: ICMPv4 protocol (1) requires IPv4 family (af=4)")
+    if proto == (58, 59) and fam != 6:
+        raise ValueError(f"rule {rid}: ICMPv6 protocol (58) requires IPv6 family (af=6)")
 
 
 def validate_raw_rules(rules: list[Rule]) -> None:

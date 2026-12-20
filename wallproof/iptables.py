@@ -44,17 +44,13 @@ _IPT_REJECT_V6: frozenset[str] = frozenset({
 _IPT_REJECT_TCP: frozenset[str] = frozenset({"tcp-reset"})
 
 
-def _tokenize_iptables_line(raw: str, lineno: int) -> tuple[list[str], bool]:
+def _tokenize_iptables_line(raw: str, lineno: int) -> list[tuple[str, bool]]:
     """Tokenize an iptables-save line strictly on ASCII space/tab and double-quote semantics.
 
-    Returns `(tokens, first_was_quoted)` so structural directives (`*table`, `:CHAIN`, `-A`,
-    `COMMIT`) cannot be smuggled inside quotes. Unlike POSIX shlex, upstream iptables-restore
-    (xshared.c) splits only on ASCII `' '` and `'\\t'` and recognizes only double quotes (`"`).
-    Failing closed on non-ASCII/control whitespace, unquoted `\\`/`'`, glued quotes, unknown
-    escapes, or unspaced `#` closes tokenizer differential smuggling completely.
+    Returns `[(token, was_quoted), ...]` so every structural directive, policy, counter, flag,
+    and target can reject quoted tokens while double-quoted `--comment` values remain valid.
     """
-    tokens: list[str] = []
-    first_was_quoted = False
+    tokens: list[tuple[str, bool]] = []
     idx = 0
     n = len(raw)
     while idx < n:
@@ -65,8 +61,6 @@ def _tokenize_iptables_line(raw: str, lineno: int) -> tuple[list[str], bool]:
         if raw[idx] == "#":
             break
         if raw[idx] == '"':
-            if not tokens:
-                first_was_quoted = True
             idx += 1
             buf: list[str] = []
             closed = False
@@ -88,7 +82,7 @@ def _tokenize_iptables_line(raw: str, lineno: int) -> tuple[list[str], bool]:
                 raise ValueError(f"line {lineno}: unclosed double quote in iptables-save line")
             if idx < n and raw[idx] not in {" ", "\t"}:
                 raise ValueError(f"line {lineno}: trailing text attached to closing quote in iptables-save line")
-            tokens.append("".join(buf))
+            tokens.append(("".join(buf), True))
             continue
 
         start = idx
@@ -103,8 +97,8 @@ def _tokenize_iptables_line(raw: str, lineno: int) -> tuple[list[str], bool]:
             if ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F:
                 raise ValueError(f"line {lineno}: unsupported control or non-ASCII whitespace U+{ord(ch):04X}")
             idx += 1
-        tokens.append(raw[start:idx])
-    return tokens, first_was_quoted
+        tokens.append((raw[start:idx], False))
+    return tokens
 
 
 def looks_like_iptables(cleaned_text: str) -> bool:
@@ -260,12 +254,16 @@ def _parse_append_rule(tokens: list[str], lineno: int) -> tuple[str, list[Rule]]
             comment_seen = True
             idx += 2
         elif tok in {"--dport", "--destination-port"}:
+            if not proto_seen or proto not in L4_PORT_SPANS:
+                raise ValueError(f"line {lineno}: {tok} requires preceding -p tcp or -p udp")
             if dports is not None or idx + 1 >= n:
                 raise ValueError(f"line {lineno}: invalid or duplicate {tok}")
             dports = [_parse_ipt_port_token(tokens[idx + 1])]
             used_single_dport = True
             idx += 2
         elif tok in {"--dports", "--destination-ports"}:
+            if not proto_seen or proto not in L4_PORT_SPANS:
+                raise ValueError(f"line {lineno}: {tok} requires preceding -p tcp or -p udp")
             if "multiport" not in active_modules or dports is not None or idx + 1 >= n:
                 raise ValueError(f"line {lineno}: invalid {tok} (requires -m multiport)")
             dports = _parse_multiport_dports(tokens[idx + 1])
@@ -356,10 +354,12 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
         if not stripped or stripped.startswith("#"):
             continue
 
-        tokens, first_was_quoted = _tokenize_iptables_line(raw, lineno)
-        if not tokens:
+        token_pairs = _tokenize_iptables_line(raw, lineno)
+        if not token_pairs:
             continue
-        if first_was_quoted:
+        tokens = [tok for tok, _q in token_pairs]
+        quoted = [q for _tok, q in token_pairs]
+        if quoted[0]:
             raise ValueError(f"line {lineno}: iptables-save structural directives cannot be quoted")
 
         if len(tokens) == 1 and tokens[0].startswith("*"):
@@ -385,6 +385,8 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
 
         head = tokens[0]
         if head.startswith(":"):
+            if any(quoted):
+                raise ValueError(f"line {lineno}: iptables chain policy declaration cannot contain quoted tokens")
             chain_name = head[1:]
             if not chain_name or len(tokens) < 2 or len(tokens) > 3:
                 raise ValueError(f"line {lineno}: malformed iptables chain declaration")
@@ -431,9 +433,13 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
         if head.startswith("[") and len(tokens) >= 2 and tokens[1] == "-A":
             _validate_counter_bracket(head, lineno)
             tokens = tokens[1:]
+            quoted = quoted[1:]
             head = tokens[0]
 
         if head == "-A":
+            for tok_idx, is_q in enumerate(quoted):
+                if is_q and (tok_idx == 0 or tokens[tok_idx - 1] != "--comment" or quoted[tok_idx - 1]):
+                    raise ValueError(f"line {lineno}: quoted token only allowed as --comment value")
             rule_chain, parsed_rules = _parse_append_rule(tokens, lineno)
             if rule_chain not in seen_policies_by_table.get("filter", set()):
                 raise ValueError(

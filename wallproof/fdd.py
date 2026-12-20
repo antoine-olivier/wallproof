@@ -116,13 +116,21 @@ def sweep_events(
     at every interior rule endpoint `lo < x < hi`. Charges actual bigint word allocation against
     `work_budget` so sparse high-index masks cannot allocate quadratic memory uncharged.
     """
+    if type(lo) is not int or type(hi) is not int or lo >= hi:
+        raise ValueError(f"invalid sweep bounds ({lo!r}, {hi!r}): expected strict int lo < hi")
+    if not isinstance(intervals, (list, tuple)):
+        raise ValueError(f"expected intervals sequence, got {type(intervals).__name__}")
+    if type(mask) is not int or mask < 0:
+        raise ValueError(f"expected non-negative int mask, got {mask!r}")
     if not mask:
         return 0, {}
+    n_rules = len(intervals)
+    if mask.bit_length() > n_rules:
+        raise ValueError(f"mask references rule index >= {n_rules}")
     if work_budget is not None:
         work_budget[0] -= mask.bit_count()
         if work_budget[0] < 0:
             raise BudgetExceeded()
-    n_rules = len(intervals)
     if n_rules < 65:
         active = 0
         events: dict[int, int] = {}
@@ -130,9 +138,12 @@ def sweep_events(
         while remaining:
             bit = remaining & -remaining
             remaining &= remaining - 1
-            start, end = intervals[bit.bit_length() - 1]
-            if start >= end:
-                raise ValueError(f"invalid half-open sweep interval ({start}, {end})")
+            iv = intervals[bit.bit_length() - 1]
+            if type(iv) is not tuple or len(iv) != 2:
+                raise ValueError(f"invalid sweep interval: {iv!r}")
+            start, end = iv
+            if type(start) is not int or type(end) is not int or start >= end:
+                raise ValueError(f"invalid half-open sweep interval ({start!r}, {end!r})")
             if start < hi and end > lo:
                 if start <= lo:
                     active ^= bit
@@ -145,9 +156,12 @@ def sweep_events(
     active_idx: list[int] = []
     ev_idx: dict[int, list[int]] = {}
     for idx in _iter_set_bits(mask):
-        start, end = intervals[idx]
-        if start >= end:
-            raise ValueError(f"invalid half-open sweep interval ({start}, {end})")
+        iv = intervals[idx]
+        if type(iv) is not tuple or len(iv) != 2:
+            raise ValueError(f"invalid sweep interval: {iv!r}")
+        start, end = iv
+        if type(start) is not int or type(end) is not int or start >= end:
+            raise ValueError(f"invalid half-open sweep interval ({start!r}, {end!r})")
         if start < hi and end > lo:
             if start <= lo:
                 active_idx.append(idx)
