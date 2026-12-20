@@ -861,6 +861,84 @@ class VerifierHardeningAndInvariantsTests(unittest.TestCase):
                 self.assertEqual(item["violations"], brute_viol)
                 self.assertEqual(item["passed"], brute_viol == 0)
 
+    def test_r2_p0_shadow_duplicate_rule_ids_never_collide(self) -> None:
+        # Case A: unnumbered line #1 colliding with explicit sequence number 1.
+        sh_a = aclproof.run_shadow(aclproof.parse_policy("allow tcp 10.0.0.0/24 any 443\n1 allow tcp 10.0.0.1/32 any 443\n"))
+        self.assertEqual(len(sh_a), 1)
+        self.assertEqual((sh_a[0]["rule"], sh_a[0]["action"], sh_a[0]["shadowed_by"]), ("#1", "ALLOW", ["#1"]))
+        # Case B: multi-block Cisco ACL with duplicate sequence #20 (first dead, second live).
+        acl_b = (
+            "ip access-list extended A\n"
+            " 10 permit tcp 10.0.0.0 0.0.0.255 any eq 443\n"
+            " 20 deny tcp host 10.0.0.5 any eq 443\n"
+            "ip access-list extended B\n"
+            " 20 permit tcp host 192.0.2.9 any eq 80\n"
+        )
+        sh_b = aclproof.run_shadow(aclproof.parse_policy(acl_b))
+        self.assertEqual(len(sh_b), 1)
+        self.assertEqual((sh_b[0]["rule"], sh_b[0]["action"], sh_b[0]["contradictory"]), ("#20", "DENY", True))
+        # Case C: live dual-stack af=0 #10 colliding with dead IPv4/IPv6 #10 rules.
+        acl_c = "10 allow tcp any any 80\n10 allow tcp 10.0.0.0/24 any 80\n10 allow tcp 2001:db8::/32 any 80\n"
+        sh_c = aclproof.run_shadow(aclproof.parse_policy(acl_c))
+        self.assertEqual(len(sh_c), 2)
+        self.assertEqual([x["af"] for x in sh_c], [4, 6])
+
+    def test_r2_p0_shadow_duplicate_id_cooperative_cover(self) -> None:
+        acl = (
+            "10 allow tcp 10.0.0.0/25 any 443\n"
+            "10 allow tcp 10.0.0.128/25 any 443\n"
+            "20 allow tcp 10.0.0.0/24 any 443\n"
+        )
+        sh = aclproof.run_shadow(aclproof.parse_policy(acl))
+        self.assertEqual(len(sh), 1)
+        self.assertTrue(sh[0]["cooperative"])
+        self.assertEqual(sh[0]["shadowed_by"], ["#10", "#10"])
+        dual = (
+            "10 allow tcp any4 any4 443\n"
+            "10 allow tcp any6 any6 443\n"
+            "20 allow tcp any any 443\n"
+        )
+        sh_dual = aclproof.run_shadow(aclproof.parse_policy(dual))
+        self.assertEqual(len(sh_dual), 1)
+        self.assertTrue(sh_dual[0]["cooperative"])
+        self.assertEqual(sh_dual[0]["shadowed_by"], ["#10", "#10"])
+
+    def test_r2_p1_compact_bare_ipv4_host_pairs_with_any_port(self) -> None:
+        a = aclproof.parse_policy("allow tcp 10.0.0.1 172.16.0.1 any")
+        b = aclproof.parse_policy("allow tcp 10.0.0.1/32 172.16.0.1/32 any")
+        self.assertEqual(aclproof.run_diff(a, b)["verdict"], "EQUIVALENT")
+        bcast = aclproof.parse_policy("allow udp 10.0.0.1 255.255.255.255 any")
+        bcast_exp = aclproof.parse_policy("allow udp 10.0.0.1/32 255.255.255.255/32 any")
+        self.assertEqual(aclproof.run_diff(bcast, bcast_exp)["verdict"], "EQUIVALENT")
+        self.assertEqual(aclproof.run_diff(bcast, aclproof.parse_policy("allow udp any4 any4 any"))["verdict"], "NOT_EQUIVALENT")
+        zero = aclproof.parse_policy("allow icmp 10.0.0.1 0.0.0.0 any")
+        zero_exp = aclproof.parse_policy("allow icmp 10.0.0.1/32 0.0.0.0/32 any")
+        self.assertEqual(aclproof.run_diff(zero, zero_exp)["verdict"], "EQUIVALENT")
+        cisco_wc = aclproof.parse_policy("permit tcp 10.0.0.0 0.0.0.255 any eq 443")
+        self.assertEqual(aclproof.run_diff(cisco_wc, aclproof.parse_policy("allow tcp 10.0.0.0/24 any 443"))["verdict"], "EQUIVALENT")
+        with self.assertRaises(ValueError):
+            aclproof.parse_policy("permit tcp 10.0.0.1 172.16.0.1 any")
+
+    def test_r2_p2_json_infinity_raises_value_error_not_overflow(self) -> None:
+        nacl_inf = '{"Entries":[{"RuleNumber":1e309,"Protocol":"6","RuleAction":"allow","CidrBlock":"10.0.0.0/8"}]}'
+        sg_inf = '{"IpPermissions":[{"IpProtocol":"tcp","FromPort":1e309,"ToPort":443,"IpRanges":[{"CidrIp":"10.0.0.0/8"}]}]}'
+        for raw in (nacl_inf, sg_inf):
+            with self.assertRaises(ValueError):
+                aclproof.parse_policy(raw)
+
+    def test_r2_p2_cli_rejects_svg_on_shadow_and_verify(self) -> None:
+        old_p = str(FIX_DIR / "demo_cisco_old.txt")
+        inv_p = str(FIX_DIR / "demo_invariants.txt")
+        with tempfile.TemporaryDirectory() as td:
+            out_svg = pathlib.Path(td) / "should_not_exist.svg"
+            for argv in (["shadow", old_p, "--svg", str(out_svg)], ["verify", old_p, inv_p, "--svg", str(out_svg)]):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as cm:
+                        aclproof.main(argv)
+                self.assertEqual(cm.exception.code, 2)
+                self.assertFalse(out_svg.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

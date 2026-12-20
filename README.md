@@ -31,7 +31,7 @@ Verdict: NOT_EQUIVALENT
 
 ![aclproof 2D Firewall Equivalence Map](docs/demo_diff_map.svg)
 
-Run the full 91-test verification suite in one command. It executes the Sprint budget guard, 445 brute-forced random worlds over 1.15 million packets, and hostile parser checks in ~3.2 s:
+Run the full 96-test verification suite in one command. It executes the Sprint budget guard, 445 brute-forced random worlds over 1.15 million packets, and hostile parser checks in ~3.6 s:
 
 ```bash
 python -m unittest discover -s tests -v
@@ -130,7 +130,7 @@ python aclproof.py shadow POLICY [--egress] [--json] [--max-states N]
 
 Every item below has automated test coverage in `tests/`:
 
-- **Cisco Extended Tables** — Named and numbered headers, remarks, `!` and `#` comments, trailing `log` or `log-input`, `host`, `any4`, `any6`, and bare host pairs. Also supports all 33 contiguous inverted wildcards with host-bit masking, `ipv6` protocol, named ports, and `eq`, `gt`, `lt`, and `range`.
+- **Cisco Extended and Compact Tables** — Named and numbered headers, remarks, `!` and `#` comments, trailing `log` or `log-input`, `host`, `any4`, `any6`, and bare host pairs on compact `allow` or `drop` rules. Cisco `permit` and `deny` rules support all 33 contiguous inverted wildcards with host-bit masking, `ipv6` protocol, named ports, and `eq`, `gt`, `lt`, and `range`.
 - **Cloud Network Tables** — Single-object `NetworkAcls` wrappers or bare `Entries` files, numeric `RuleNumber` sorting, strict ingress vs `--egress` isolation, IPv4 and IPv6 blocks, and wildcard `IcmpTypeCode` of `-1`.
 - **Cloud Security Groups** — Single-object `SecurityGroups` wrappers or bare `IpPermissions` and `IpPermissionsEgress`, multiple address ranges, protocol `-1`, and cross-vendor equivalence proofs against Cisco and compact `.acl` tables.
 - **Dual-Stack Invariants** — Strict IPv4 and IPv6 isolation with exact $2^{88}$ and $2^{280}$ volumes. Tests also verify transitivity across mixed-family rules, `diff(A, B)` symmetry, network aggregation, and equivalence after deleting dead rules.

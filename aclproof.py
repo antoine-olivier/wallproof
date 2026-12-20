@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ==============================================================================
-# aclproof - Exact IPv4/IPv6 firewall verifier, invariant prover & minimizer.
+# aclproof - Exact IPv4/IPv6 firewall equivalence, shadowing & invariant prover.
 #
 # Standard library only (0 external dependencies). Core architecture:
 #   1. Parsers  : Cisco IOS Extended ACLs (contiguous inverted wildcards), AWS
@@ -11,11 +11,9 @@
 #                 boxes (proto [0,256), port [0,65536), src_ip, dst_ip) using
 #                 1D sweep-lines and arbitrary-precision Python int bitmasks.
 #   3. Analyses : diff (equivalence + witness), shadow (cooperative dead rules),
-#                 verify (Zelkova-style security invariants), minimize (pruning
-#                 self-certified via diff == EQUIVALENT), and 2D SVG Leak Map.
+#                 verify (Zelkova-style security invariants), and 2D SVG Leak Map.
 # ==============================================================================
-import argparse, html, ipaddress, json, pathlib, sys
-from functools import lru_cache
+import argparse, functools, html, ipaddress, json, pathlib, sys
 
 # Canonical protocol spans [lo, hi), reverse names, Cisco port aliases, and
 # stateful/L3-option Cisco keywords that must fail closed with ValueError.
@@ -73,20 +71,20 @@ def parse_port(toks):
     return port_span(a, b)
 
 
-def parse_addr(toks, i, is_src=False):
+def parse_addr(toks, i, is_src=False, cisco=True):
     # Supports any/any4/any6, CIDR, Cisco "host <ip>", bare IPv4/IPv6, and
-    # contiguous Cisco inverted wildcards (wc & (wc + 1) == 0). For source IPs,
-    # only treats a trailing dotted token as a wildcard if an address follows,
-    # so bare "10.0.0.1 172.16.0.1 443" and "10.0.0.1 172.16.0.1/32" work cleanly.
+    # contiguous Cisco inverted wildcards (wc & (wc + 1) == 0, enabled only on
+    # Cisco permit/deny rules so compact allow/drop host pairs with "any" port
+    # stay unambiguous). For source IPs, consumes a wildcard only if an address follows.
     t = toks[i].lower() if i < len(toks) else ""
     if t in {"any", "any4", "any6"} or "/" in t:
         return (*net_range(t), i + 1) if "/" in t else (None, {"any": 0, "any4": 4, "any6": 6}[t], i + 1)
     ip, nxt = ipaddress.ip_address(toks[i + 1] if t == "host" and i + 1 < len(toks) else t), i + 1 + (t == "host")
-    a2 = toks[nxt + 1] if nxt + 1 < len(toks) else ""
-    if (t != "host" and ip.version == 4 and nxt < len(toks) and toks[nxt].count(".") == 3 and "/" not in toks[nxt]
-            and (not is_src or a2.lower() in {"any", "any4", "any6", "host"} or any(c in a2 for c in "./:"))):
-        if (wc := int(ipaddress.IPv4Address(toks[nxt]))) & (wc + 1):
-            raise ValueError(f"non-contiguous Cisco wildcard: {toks[nxt]}")
+    a2 = toks[nxt + 1].lower() if nxt + 1 < len(toks) else ""
+    if (cisco and t != "host" and ip.version == 4 and nxt < len(toks) and (w := toks[nxt]).count(".") == 3
+            and "/" not in w and (not is_src or a2 in {"any", "any4", "any6", "host"} or any(c in a2 for c in "./:"))):
+        if (wc := int(ipaddress.IPv4Address(w))) & (wc + 1):
+            raise ValueError(f"non-contiguous Cisco wildcard: {w}")
         return (int(ip) & ~wc, (int(ip) & ~wc) + wc + 1), 4, nxt + 1
     return (int(ip), int(ip) + 1), ip.version, nxt
 
@@ -121,7 +119,7 @@ def parse_aws_json(d, egress=False):
             return [make_rule(f"SG#{i}.{j}", True, parse_proto(p.get("IpProtocol", "-1")), pt(p.get("FromPort"),
                     p.get("ToPort")), *side(r.get("CidrIp") or r.get("CidrIpv6"))) for i, p in enumerate(d[sg], 1)
                     for j, r in enumerate(p.get("IpRanges", []) + p.get("Ipv6Ranges", []), 1)]
-    except (KeyError, TypeError, AttributeError) as e:
+    except (KeyError, TypeError, AttributeError, OverflowError) as e:
         raise ValueError(f"malformed AWS JSON: {e}") from None
     raise ValueError("unrecognized JSON firewall format")
 
@@ -142,8 +140,8 @@ def parse_policy(text, egress=False):
         toks, low = (toks[:-1], low[:-1]) if low[-1] in {"log", "log-input"} else (toks, low)
         if pos + 3 >= len(toks) or (UNSUP & set(low[pos:])) or low[pos] not in {"allow", "permit", "deny", "drop"}:
             raise ValueError(f"line {ln}: unsupported or invalid rule")
-        src, saf, nxt = parse_addr(toks, pos + 2, is_src=True)
-        dst, daf, nxt = parse_addr(toks, nxt)
+        src, saf, nxt = parse_addr(toks, pos + 2, True, low[pos] in {"permit", "deny"})
+        dst, daf, nxt = parse_addr(toks, nxt, False, low[pos] in {"permit", "deny"})
         rules.append(make_rule(rid, low[pos] in {"allow", "permit"}, parse_proto(toks[pos + 1]),
             parse_port(toks[nxt:]), src, saf, dst, daf, {"ip": 4, "ipv6": 6}.get(low[pos + 1], 0)))
     return rules
@@ -208,7 +206,7 @@ def diff_family(ra_list, rb_list, def_a, def_b, af, max_states=100000):
             yield x, nxt, prune(ca, wa[d + 1]), prune(cb, wb[d + 1])
             ca, cb, x = ca ^ eva.get(nxt, 0), cb ^ evb.get(nxt, 0), nxt
 
-    @lru_cache(maxsize=None)
+    @functools.lru_cache(maxsize=None)
     def solve_node(d, ma, mb):
         tick(budget)
         tl, tt, wl, wt = 0, 0, None, None
@@ -250,7 +248,7 @@ def shadow_family(rules, af, max_states=100000):
                        if all(rules[i][2][d][0] < rbox[d][1] and rules[i][2][d][1] > rbox[d][0] for d in range(4))):
             cw = prep_policy(rules[:idx], rbox)[2]
 
-            @lru_cache(maxsize=None)
+            @functools.lru_cache(maxsize=None)
             def cover_node(d, m):
                 tick(budget)
                 cur, ev, used = *sweep_events(rbox[d][0], rbox[d][1], ivs[d], m), 0
@@ -270,7 +268,7 @@ def shadow_family(rules, af, max_states=100000):
 
 
 # ==============================================================================
-# 3. REPORTING, INVARIANT PROVER, CERTIFIED MINIMIZER, 2D SVG MAP & CLI
+# 3. REPORTING, INVARIANT PROVER, 2D SVG LEAK MAP & CLI
 # ==============================================================================
 
 def fmt_witness(w, af, ra, rb, da, db):
@@ -342,14 +340,16 @@ def run_diff(ra, rb, def_a=False, def_b=False, max_states=100000):
 
 
 def run_shadow(rules, max_states=100000):
-    # An af=0 dual-stack rule is truly DEAD only if shadowed in BOTH IPv4 and IPv6.
+    # Tag rules by list index so duplicate IDs never collide; an af=0 rule is
+    # truly DEAD only if shadowed in BOTH IPv4 and IPv6.
     afs = [4, 6] if any(r[2] != 4 for r in rules) else [4]
-    by = {a: {s["rule"]: s for s in shadow_family(family_rules(rules, a), a, max_states)} for a in afs}
-    return [{"af": raf, "rule": rid, "action": hs[0]["action"],
-             "shadowed_by": (cov := list(dict.fromkeys(x for h in hs for x in h["shadowed_by"]))),
-             "cooperative": len(cov) > 1, "contradictory": any(h["contradictory"] for h in hs)}
-            for rid, _al, raf, _box in rules if all(rid in by[a] for a in ([raf] if raf else afs))
-            for hs in ([by[a][rid] for a in ([raf] if raf else afs)],)]
+    tag = [(f"{i}\0{r[0]}", *r[1:]) for i, r in enumerate(rules)]
+    by = {a: {s["rule"]: s for s in shadow_family(family_rules(tag, a), a, max_states)} for a in afs}
+    return [{"af": f, "rule": rid, "action": hs[0]["action"], "cooperative": len(tc) > 1,
+             "shadowed_by": [x.split("\0", 1)[1] for x in tc], "contradictory": any(h["contradictory"] for h in hs)}
+            for i, (rid, _, f, _) in enumerate(rules) for k, need in ((f"{i}\0{rid}", [f] if f else afs),)
+            if all(k in by[a] for a in need) for hs in ([by[a][k] for a in need],)
+            for tc in (list(dict.fromkeys(x for h in hs for x in h["shadowed_by"])),)]
 
 
 def run_verify(rules, specs, def_allow=False, max_states=100000):
@@ -369,8 +369,8 @@ def main(argv=None):
                  ("--egress", dict(action="store_true")), ("--max-states", dict(type=int, default=100000))]:
         ap.add_argument(f, **k)
     ns = ap.parse_args(argv)
-    if len(ns.files) != (0 if ns.cmd == "demo" else 1 if ns.cmd == "shadow" else 2):
-        ap.error(f"invalid file count for {ns.cmd}")
+    if len(ns.files) != {"demo": 0, "shadow": 1}.get(ns.cmd, 2) or (ns.svg and ns.cmd in {"shadow", "verify"}):
+        ap.error(f"invalid arguments for {ns.cmd}")
     da, ms = ns.default == "allow", ns.max_states
     d = (r := pathlib.Path(__file__).resolve().parent) / ("fixtures" if (r / "fixtures").is_dir() else "../runs")
     fs = [str(d / f) for f in ("demo_cisco_old.txt", "demo_cisco_new.txt")] if ns.cmd == "demo" else ns.files
