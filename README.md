@@ -18,7 +18,7 @@ You only need Python 3.10 or newer. No package install, no network access, no co
 python -m unittest discover -s tests -v
 ```
 
-This single command runs **144 deterministic tests** in ~20 seconds, covering:
+This single command runs **148 deterministic tests** in ~22 seconds, covering:
 - **445 brute-forced mini-worlds** spanning over 1.15 million concrete packets against an independent non-circular oracle.
 - **24/24 in-memory AST self-mutants killed (100% kill rate)** across all 8 production modules using real test-suite methods, proving zero circularity.
 - **200 seeded random dual-stack policies** verify algebraic laws and independent witness soundness. Another **1,500 mutated hostile inputs** fuzz all four parsers.
@@ -119,7 +119,7 @@ Every claim below is backed by at least one named test in `tests/`. `test_readme
 | NUL bytes, invalid UTF-8 binary files, and non-ASCII Unicode digits rejected loudly | `test_parser_rejects_nul_bytes_invalid_utf8_and_non_ascii_digits` |
 | IPv6 interface scope IDs and mismatched IPv4 or IPv6 JSON CIDR fields rejected | `test_parser_rejects_ipv6_scope_ids_and_mismatched_aws_cidr_families` |
 | Missing `IpProtocol` in Security Groups, missing or `-1` TCP or UDP Security Group ports, empty Security Group ranges, bare or dotted cloud CIDRs, explicit ports on non-TCP or non-UDP rules, malformed inactive-direction NACL entries, and invalid ICMP families fail closed | `test_r5_p1_aws_sg_missing_protocol_and_all_traffic_with_ports_rejected`, `test_r5_p1_icmp_negative_type_and_explicit_full_range_ports_rejected`, `test_audit_p1_aws_dual_stack_32767_strict_cidr_non_l4_ports_and_icmp_family`, `test_r5_p1_direct_api_invalid_af_and_non_bool_egress_rejected`, `test_r5_p2_empty_svg_negative_zero_port_empty_cidr_and_xml_ctrl_chars` |
-| Non-positive `--max-states`, non-bool API defaults, `--default` on `shadow`, `--chain` on non-iptables files, bad CLI args, missing files, and unwritable SVG or SARIF paths exit `2` | `test_cli_and_api_reject_non_positive_max_states_and_non_bool_defaults`, `test_cli_handles_unwritable_svg_path_and_module_entrypoint`, `test_p1_cli_missing_file_and_bad_syntax_exit_2`, `test_p2_cli_rejects_extra_positional_args_exit_2`, `test_r2_p2_cli_rejects_svg_on_shadow_and_verify`, `test_sarif_determinism_and_cli_error_guards`, `test_audit_p1_egress_dst_cidrs_svg_leak_priority_lf_and_cli_flags` |
+| Non-positive `--max-states`, non-bool API defaults, `--default` on `shadow` or `demo`, `--chain` on non-iptables files, bad CLI args, missing files, and unwritable SVG or SARIF paths exit `2` | `test_cli_and_api_reject_non_positive_max_states_and_non_bool_defaults`, `test_cli_handles_unwritable_svg_path_and_module_entrypoint`, `test_p1_cli_missing_file_and_bad_syntax_exit_2`, `test_p2_cli_rejects_extra_positional_args_exit_2`, `test_r2_p2_cli_rejects_svg_on_shadow_and_verify`, `test_sarif_determinism_and_cli_error_guards`, `test_audit_p1_egress_dst_cidrs_svg_leak_priority_lf_and_cli_flags`, `test_t0_p1_iptables_missing_chain_policy_aws_proto_cidrs_non_l4_witness_and_demo_default` |
 
 ### 3. Ambiguous Inputs
 
@@ -128,7 +128,7 @@ Every claim below is backed by at least one named test in `tests/`. `test_readme
 | Duplicate JSON keys rejected via `object_pairs_hook` to prevent action key smuggling | `test_aws_json_rejects_duplicate_keys_anti_smuggling` |
 | Entries defining both `CidrBlock` and `Ipv6CidrBlock`, or both `CidrIp` and `CidrIpv6`, rejected; dual-stack AWS `RuleNumber: 32767` pairs accepted | `test_aws_json_rejects_dual_ipv4_and_ipv6_cidr_in_same_entry`, `test_audit_p1_aws_dual_stack_32767_strict_cidr_non_l4_ports_and_icmp_family` |
 | Mixed NACL and Security Group keys or multi-object cloud wrappers rejected | `test_aws_json_rejects_mixed_nacl_and_sg_keys_or_wrappers`, `test_p0_aws_multi_object_wrapper_rejected` |
-| Extra trailing tokens, double `log`, standard or multiple numbered Cisco ACLs, duplicate named blocks, mixed sequence numbers, truncated Cisco rules, wildcard bypasses, and `-1` outside AWS JSON rejected | `test_cisco_rejects_ambiguous_extra_tokens_and_truncated_headers`, `test_r5_p1_truncated_standard_and_malformed_cisco_headers_rejected`, `test_audit_p0_cisco_block_af_sequence_sorting_and_multi_acl_rejected`, `test_audit_p0_cisco_truncated_rule_and_wildcard_bypass_rejected` |
+| Extra trailing tokens, double `log`, standard or multiple numbered Cisco ACLs, duplicate named blocks, mixed sequence numbers, sequence `0`, bare IPv6 or IPv6 wildcards, mixed bare and named Cisco blocks, truncated rules, wildcard bypasses, and `-1` outside AWS JSON rejected | `test_cisco_rejects_ambiguous_extra_tokens_and_truncated_headers`, `test_r5_p1_truncated_standard_and_malformed_cisco_headers_rejected`, `test_audit_p0_cisco_block_af_sequence_sorting_and_multi_acl_rejected`, `test_audit_p0_cisco_truncated_rule_and_wildcard_bypass_rejected`, `test_t0_p0_cisco_ipv6_wildcard_bare_ipv6_strict_ports_seq0_and_mixed_blocks_rejected` |
 | Duplicate rule IDs across unnumbered compact rules or dual-stack Cisco blocks never collide in shadowing proofs | `test_r2_p0_shadow_duplicate_rule_ids_never_collide` |
 
 ### 4. Huge Inputs and Fail-Closed State Budget
@@ -137,7 +137,7 @@ Every claim below is backed by at least one named test in `tests/`. `test_readme
 | :--- | :--- |
 | Files exceeding the 10 MB safety cap are rejected via bounded binary read `read(MAX + 1)` with zero `stat()` race | `test_oversized_text_and_file_rejected_before_parsing_in_constant_time`, `test_audit_p1_tick_exact_boundary_and_bounded_file_read` |
 | 1,000-rule dual-stack diff plus shadowing catches a single `/128` IPv6 leak in `< 0.5 s` | `test_1000_rule_dual_stack_policy_exact_diff_and_shadow_under_half_second` |
-| 2,500 identical rules enforce per-rule `shadow` budget in `< 0.2 s` and scale linearly; `verify` isolates required IP families | `test_audit_p1_shadow_o_n2_budget_guard_and_verify_family_isolation` |
+| 5,000 disjoint rules and 2,500 identical rules run `shadow` in $O(N \log N)$ under `< 0.5 s`; overlapping cross-products enforce `max_states`; `verify` checks dual-stack invariants cleanly | `test_audit_p1_shadow_o_n2_budget_guard_and_verify_family_isolation`, `test_t0_p1_shadow_disjoint_o_nlogn_and_overlapping_budget_enforced`, `test_t0_p0_verify_af0_congruence_and_default_allow_ipv6_leak` |
 | Exact arbitrary-precision integer arithmetic across all $2^{280}$ IPv6 tuples with zero float loss | `test_ipv6_full_2_280_volume_exact_precision_no_float_rounding` |
 | Adversarial 4D hyper-checkerboards hit `--max-states` cleanly and exit `3` (`INCONCLUSIVE`) | `test_adversarial_4d_hyper_checkerboard_triggers_budget_cleanly`, `test_cli_budget_exceeded_returns_exit_3_and_stderr` |
 | Leaf-heavy policies never evict cached internal FDD states or trigger spurious budget errors | `test_p1_leaf_heavy_policy_no_cache_eviction_or_spurious_budget` |
@@ -162,7 +162,7 @@ Every claim below is backed by at least one named test in `tests/`. `test_readme
 
 - **Stateful cloud return traffic**: AWS Security Groups are evaluated strictly as stateless directional filters (`IpPermissions` or `IpPermissionsEgress`). Connection tracking for return traffic is out of scope.
 - **Linux `iptables -j REJECT` error packets**: `-j REJECT` is modeled as `DENY` with the same blocked verdict as `DROP` — verified by `test_iptables_multiport_port_ranges_reject_and_ip6tables`.
-- **Compact `.acl` vs Cisco syntax**: `allow` and `drop` accept bare host addresses. Cisco `permit` and `deny` require `any`, `host`, `/prefix`, or a wildcard — verified by `test_audit_p0_cisco_truncated_rule_and_wildcard_bypass_rejected`.
+- **Compact `.acl` vs Cisco syntax**: `allow` and `drop` accept bare hosts. Cisco `permit` and `deny` require `any`, `host`, `/prefix`, or an IPv4 wildcard — verified by `test_audit_p0_cisco_truncated_rule_and_wildcard_bypass_rejected`, `test_t0_p0_cisco_ipv6_wildcard_bare_ipv6_strict_ports_seq0_and_mixed_blocks_rejected`.
 
 ### Rejected Unsupported Constructs
 

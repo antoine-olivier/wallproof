@@ -29,10 +29,7 @@ def gen_mini_policy(rng, n_rules):
     rules = []
     for i in range(n_rules):
         allow = rng.choice([True, False])
-        pr = rng.choice([(6, 7), (17, 18), (6, 18)])
-        if pr == (6, 18):
-            # Restrict strictly to {6, 17} via single proto or two rules; keep exact mini-world {6, 17}
-            pr = rng.choice([(6, 7), (17, 18)])
+        pr = rng.choice([(6, 7), (17, 18)])
         p_lo = rng.randint(0, 15)
         p_hi = rng.randint(p_lo, 15) + 1
         s_pref = rng.choice([28, 29, 30, 31, 32])

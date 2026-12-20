@@ -57,7 +57,7 @@ def _parse_witness_packet(packet_str: str, af: int) -> tuple[int, int, int, int]
     src_part, rest = packet_str.split(" -> ", 1)
     dst_port, proto_str = rest.rsplit("/", 1)
     proto = wallproof.PROTOS[proto_str][0] if proto_str in wallproof.PROTOS else int(proto_str)
-    if proto in {1, 58}:
+    if proto not in {6, 17}:
         dst_part = dst_port.strip("[]")
         port_val = 0
     elif af == 6:
@@ -976,6 +976,103 @@ class AlgebraicAndPropertyFuzzingTests(unittest.TestCase):
                 self.assertEqual(cm.exception.code, 2)
                 rc_chain_bad = wallproof.main(["shadow", str(a_f), "--chain", "INPUT"])
                 self.assertEqual(rc_chain_bad, 2)
+
+    def test_t0_p0_verify_af0_congruence_and_default_allow_ipv6_leak(self) -> None:
+        # P0-1 Reproducer A: IPv4-only policy with --default allow MUST FAIL dual-stack af=0 deny spec on IPv6
+        v4_pol = wallproof.parse_policy("deny tcp any4 any4 22")
+        af0_spec = wallproof.parse_policy("deny tcp any any 22")
+        res = wallproof.run_verify(v4_pol, af0_spec, def_allow=True)
+        self.assertEqual(res["verdict"], "FAIL")
+        self.assertEqual(res["results"][0]["violations"], 1 << 256)
+        self.assertEqual(res["results"][0]["witness"]["packet"], ":: -> [::]:22/tcp")
+
+        # P0-1 Reproducer B: Congruence — equivalent policies p1 == p2 must yield identical verify verdict on af=0 spec
+        p1 = wallproof.parse_policy("allow tcp any4 any4 443")
+        p2 = wallproof.parse_policy("allow tcp any4 any4 443\ndeny udp 2001:db8::1/128 ::1/128 9999")
+        sp = wallproof.parse_policy("allow tcp any any 443")
+        self.assertEqual(wallproof.run_diff(p1, p2)["verdict"], "EQUIVALENT")
+        v1 = wallproof.run_verify(p1, sp)
+        v2 = wallproof.run_verify(p2, sp)
+        self.assertEqual((v1["verdict"], v2["verdict"]), ("FAIL", "FAIL"))
+        self.assertEqual(v1["results"][0]["violations"], 1 << 256)
+        self.assertEqual(v2["results"][0]["violations"], 1 << 256)
+
+    def test_t0_p0_cisco_ipv6_wildcard_bare_ipv6_strict_ports_seq0_and_mixed_blocks_rejected(self) -> None:
+        bad_cisco = [
+            "ipv6 access-list V6\n 10 permit ipv6 2001:db8:: ::ffff any\n",
+            "ipv6 access-list V6\n 10 permit tcp 2001:db8:: ::ffff eq 443\n",
+            "deny tcp 2001:db8::1 any eq 443\n",
+            "permit ip any any any\n",
+            "permit icmp any any any\n",
+            "permit tcp any any 443\n",
+            "permit tcp any any 80-443\n",
+            "0 permit ip any any\n",
+            "ip access-list extended A\n 10 allow tcp any any eq 443\n",
+            "access-list 100 permit tcp any any eq 80\npermit tcp any any eq 443\n",
+            "permit tcp any any eq 80\nip access-list extended A\n 10 permit tcp any any eq 443\n",
+        ]
+        for idx, raw in enumerate(bad_cisco):
+            with self.subTest(bad_cisco=idx, snippet=raw.strip()[:55]):
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy(raw)
+
+    def test_t0_p1_shadow_disjoint_o_nlogn_and_overlapping_budget_enforced(self) -> None:
+        # 5,000 disjoint rules finish in O(N log N) without quadratic slowdown
+        disjoint = wallproof.parse_policy(
+            "\n".join(f"allow tcp 10.{i // 256}.{i % 256}.1/32 any4 443" for i in range(5000))
+        )
+        t0 = time.perf_counter()
+        self.assertEqual(wallproof.run_shadow(disjoint, max_states=5005), [])
+        self.assertLess(time.perf_counter() - t0, 0.5)
+
+        # True 2D overlapping cross-product respects max_states strictly (no quadratic budget bypass)
+        cross_src = [f"allow tcp 10.0.{i}.0/24 any4 443" for i in range(200)]
+        cross_dst = [f"allow tcp any4 172.16.{j}.0/24 443" for j in range(200)]
+        cross_pol = wallproof.parse_policy("\n".join(cross_src + cross_dst))
+        with self.assertRaises(wallproof.BudgetExceeded):
+            wallproof.run_shadow(cross_pol, max_states=500)
+
+    def test_t0_p1_iptables_missing_chain_policy_aws_proto_cidrs_non_l4_witness_and_demo_default(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        # Non-L4 witnesses (GRE/ESP/proto 0) omit misleading ':0' port
+        rep_gre = wallproof.run_diff([], wallproof.parse_policy("allow 47 10.0.0.1/32 172.16.0.1/32"))
+        self.assertEqual(rep_gre["families"][0]["leak_info"]["packet"], "10.0.0.1 -> 172.16.0.1/gre")
+
+        # Reject missing :CHAIN policy, custom chain without built-in policy, * filter, *bogus, unspaced #
+        bad_ipt = [
+            ("*filter\n:OUTPUT ACCEPT [0:0]\n-A INPUT -s 10.0.0.0/8 -p tcp --dport 443 -j ACCEPT\nCOMMIT\n", None),
+            ("*filter\n:INPUT DROP [0:0]\n-A MYCHAIN -s 10.0.0.1/32 -j DROP\nCOMMIT\n", "MYCHAIN"),
+            ("* filter\n:INPUT DROP [0:0]\nCOMMIT\n", None),
+            ("*bogus\nCOMMIT\n*filter\n:INPUT DROP [0:0]\nCOMMIT\n", None),
+            ("*filter\n:INPUT DROP [0:0]\n-A INPUT -p tcp --dport 443 -j ACCEPT#x\nCOMMIT\n", None),
+        ]
+        for raw, ch in bad_ipt:
+            with self.subTest(bad_ipt=raw.splitlines()[0]):
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy(raw, chain=ch)
+
+        # Reject non-AWS protocol wildcards, leading-zero AWS CIDR prefixes, and corrupted inactive SG direction
+        bad_aws = [
+            {"Entries": [{"RuleNumber": 100, "Protocol": "ipv6", "RuleAction": "allow", "CidrBlock": "10.0.0.0/8"}]},
+            {"Entries": [{"RuleNumber": 100, "Protocol": "ip", "RuleAction": "allow", "CidrBlock": "10.0.0.0/8"}]},
+            {"Entries": [{"RuleNumber": 100, "Protocol": "any", "RuleAction": "allow", "CidrBlock": "10.0.0.0/8"}]},
+            {"Entries": [{"RuleNumber": 100, "Protocol": "all", "RuleAction": "allow", "CidrBlock": "10.0.0.0/8"}]},
+            {"Entries": [{"RuleNumber": 100, "Protocol": "6", "RuleAction": "allow", "CidrBlock": "10.0.0.0/08"}]},
+            {"Entries": [{"RuleNumber": 100, "Protocol": "6", "RuleAction": "allow", "CidrBlock": "0.0.0.0/00"}]},
+            {"IpPermissions": [], "IpPermissionsEgress": "BOGUS"},
+        ]
+        for idx, doc in enumerate(bad_aws):
+            with self.subTest(bad_aws=idx):
+                with self.assertRaises(ValueError):
+                    wallproof.parse_policy(json.dumps(doc))
+
+        # demo --default allow exits 2 loudly
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                wallproof.main(["demo", "--default", "allow"])
+            self.assertEqual(cm.exception.code, 2)
 
     def test_adversarial_parser_fuzzing_1000_mutated_inputs_never_crash_unhandled(self) -> None:
         rng = random.Random(2026)

@@ -199,12 +199,7 @@ def _disable_ipt_missing_commit(fn: ast.FunctionDef) -> bool:
 def _disable_ipt_unknown_chain(fn: ast.FunctionDef) -> bool:
     for stmt in reversed(fn.body):
         if isinstance(stmt, ast.If) and any(isinstance(s, ast.Raise) for s in stmt.body):
-            if (
-                isinstance(stmt.test, ast.UnaryOp)
-                and isinstance(stmt.test.op, ast.Not)
-                and isinstance(stmt.test.operand, ast.Name)
-                and stmt.test.operand.id == "target_chain_seen"
-            ):
+            if any(isinstance(n, ast.Name) and n.id == "target_chain_seen" for n in ast.walk(stmt.test)):
                 stmt.test = ast.Constant(value=False)
                 return True
     return False
