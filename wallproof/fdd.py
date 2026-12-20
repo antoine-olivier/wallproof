@@ -131,6 +131,8 @@ def sweep_events(
             bit = remaining & -remaining
             remaining &= remaining - 1
             start, end = intervals[bit.bit_length() - 1]
+            if start >= end:
+                raise ValueError(f"invalid half-open sweep interval ({start}, {end})")
             if start < hi and end > lo:
                 if start <= lo:
                     active ^= bit
@@ -144,6 +146,8 @@ def sweep_events(
     ev_idx: dict[int, list[int]] = {}
     for idx in _iter_set_bits(mask):
         start, end = intervals[idx]
+        if start >= end:
+            raise ValueError(f"invalid half-open sweep interval ({start}, {end})")
         if start < hi and end > lo:
             if start <= lo:
                 active_idx.append(idx)

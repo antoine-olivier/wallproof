@@ -17,6 +17,7 @@ from .models import (
     Span,
     require_strict_bool,
     require_strict_int,
+    split_ascii_tokens,
     split_strict_lines,
     validate_policy_text,
 )
@@ -25,34 +26,53 @@ _ANY_FAMILY: dict[str, int] = {"any": 0, "any4": 4, "any6": 6}
 _PROTO_FAMILY: dict[str, int] = {"ip": 4, "ipv6": 6}
 _ICMP_FAMILY: dict[Span, int] = {(1, 2): 4, (58, 59): 6}
 _AWS_WRAPPER_KEYS: frozenset[str] = frozenset({"NetworkAcls", "SecurityGroups"})
-_AWS_V4_RANGE_KEYS: frozenset[str] = frozenset({"CidrIp", "Description"})
-_AWS_V6_RANGE_KEYS: frozenset[str] = frozenset({"CidrIpv6", "Description"})
-_SG_ONLY_KEYS: frozenset[str] = frozenset({
+_AWS_NACL_WRAPPER_ALLOWED: frozenset[str] = frozenset({"NetworkAcls", "NextToken", "ResponseMetadata"})
+_AWS_SG_WRAPPER_ALLOWED: frozenset[str] = frozenset({"SecurityGroups", "NextToken", "ResponseMetadata"})
+_AWS_NACL_DOC_ALLOWED: frozenset[str] = frozenset({
+    "Entries",
+    "NetworkAclId",
+    "VpcId",
+    "IsDefault",
+    "Associations",
+    "Tags",
+    "OwnerId",
+    "NextToken",
+})
+_AWS_SG_DOC_ALLOWED: frozenset[str] = frozenset({
+    "IpPermissions",
+    "IpPermissionsEgress",
+    "GroupId",
+    "GroupName",
+    "Description",
+    "VpcId",
+    "OwnerId",
+    "Tags",
+    "SecurityGroupArn",
+    "NextToken",
+})
+_AWS_NACL_ENTRY_KEYS: frozenset[str] = frozenset({
+    "RuleNumber",
+    "Protocol",
+    "RuleAction",
+    "Egress",
+    "CidrBlock",
+    "Ipv6CidrBlock",
+    "PortRange",
+    "IcmpTypeCode",
+})
+_AWS_PORT_RANGE_KEYS: frozenset[str] = frozenset({"From", "To"})
+_AWS_ICMP_KEYS: frozenset[str] = frozenset({"Type", "Code"})
+_AWS_SG_PERM_KEYS: frozenset[str] = frozenset({
+    "IpProtocol",
     "FromPort",
     "ToPort",
-    "IpProtocol",
     "IpRanges",
     "Ipv6Ranges",
     "UserIdGroupPairs",
     "PrefixListIds",
-    "IpPermissions",
-    "IpPermissionsEgress",
-    "SecurityGroups",
-    "NetworkAcls",
 })
-_NACL_ONLY_KEYS: frozenset[str] = frozenset({
-    "PortRange",
-    "IcmpTypeCode",
-    "RuleNumber",
-    "RuleAction",
-    "CidrBlock",
-    "Ipv6CidrBlock",
-    "Protocol",
-    "Egress",
-    "Entries",
-    "SecurityGroups",
-    "NetworkAcls",
-})
+_AWS_V4_RANGE_KEYS: frozenset[str] = frozenset({"CidrIp", "Description"})
+_AWS_V6_RANGE_KEYS: frozenset[str] = frozenset({"CidrIpv6", "Description"})
 
 
 def net_range(
@@ -330,9 +350,11 @@ def _parse_aws_nacl(entries: list[Any], egress: bool) -> list[Rule]:
     for entry in entries:
         if not isinstance(entry, dict):
             raise ValueError("AWS NACL entry must be a JSON object")
-        bad_sg_keys = sorted(_SG_ONLY_KEYS & entry.keys())
-        if bad_sg_keys:
-            raise ValueError(f"AWS NACL entry contains misplaced Security Group key(s): {', '.join(bad_sg_keys)}")
+        extra_entry_keys = sorted(set(entry.keys()) - _AWS_NACL_ENTRY_KEYS)
+        if extra_entry_keys:
+            raise ValueError(
+                f"AWS NACL entry contains unknown or misplaced key(s): {', '.join(extra_entry_keys)}"
+            )
         if "Egress" not in entry:
             raise ValueError("AWS NACL entry missing required boolean 'Egress' field")
         entry_egress = require_strict_bool(entry["Egress"], "Egress")
@@ -352,6 +374,9 @@ def _parse_aws_nacl(entries: list[Any], egress: bool) -> list[Rule]:
             ic = entry["IcmpTypeCode"]
             if not isinstance(ic, dict):
                 raise ValueError("AWS NACL IcmpTypeCode must be an object")
+            extra_ic = sorted(set(ic.keys()) - _AWS_ICMP_KEYS)
+            if extra_ic:
+                raise ValueError(f"AWS NACL IcmpTypeCode contains unknown key(s): {', '.join(extra_ic)}")
             ic_type = require_strict_int(ic["Type"], "IcmpTypeCode.Type")
             ic_code = require_strict_int(ic["Code"], "IcmpTypeCode.Code")
             if ic_type != -1 or ic_code != -1:
@@ -364,6 +389,9 @@ def _parse_aws_nacl(entries: list[Any], egress: bool) -> list[Rule]:
             pr = entry["PortRange"]
             if not isinstance(pr, dict):
                 raise ValueError("AWS NACL PortRange must be a JSON object")
+            extra_pr = sorted(set(pr.keys()) - _AWS_PORT_RANGE_KEYS)
+            if extra_pr:
+                raise ValueError(f"AWS NACL PortRange contains unknown key(s): {', '.join(extra_pr)}")
             port = port_span(
                 require_strict_int(pr["From"], "PortRange.From"),
                 require_strict_int(pr["To"], "PortRange.To"),
@@ -421,10 +449,10 @@ def _parse_aws_sg(perms: list[Any], egress: bool, allow_dynamic_refs: bool = Fal
     for perm_idx, perm in enumerate(perms, 1):
         if not isinstance(perm, dict):
             raise ValueError("AWS SG permission must be a JSON object")
-        bad_nacl_keys = sorted(_NACL_ONLY_KEYS & perm.keys())
-        if bad_nacl_keys:
-            keys_str = ", ".join(bad_nacl_keys)
-            raise ValueError(f"AWS SG permission #{perm_idx} contains misplaced NACL key(s): {keys_str}")
+        extra_perm_keys = sorted(set(perm.keys()) - _AWS_SG_PERM_KEYS)
+        if extra_perm_keys:
+            keys_str = ", ".join(extra_perm_keys)
+            raise ValueError(f"AWS SG permission #{perm_idx} contains unknown or misplaced key(s): {keys_str}")
         has_dyn_ref = False
         for dyn_key in ("UserIdGroupPairs", "PrefixListIds"):
             if dyn_key in perm and perm[dyn_key] is not None:
@@ -495,11 +523,13 @@ def parse_aws_json(doc: Any, egress: bool = False) -> list[Rule]:
             if len(wrappers) > 1:
                 raise ValueError("ambiguous JSON containing both NetworkAcls and SecurityGroups")
             if len(wrappers) == 1:
-                if any(k in doc for k in ("Entries", "IpPermissions", "IpPermissionsEgress")):
-                    raise ValueError(
-                        f"ambiguous JSON mixing '{wrappers[0]}' wrapper with top-level Entries/IpPermissions"
-                    )
                 wrapper_kind = wrappers[0]
+                allowed_top = _AWS_NACL_WRAPPER_ALLOWED if wrapper_kind == "NetworkAcls" else _AWS_SG_WRAPPER_ALLOWED
+                extra_top = sorted(set(doc.keys()) - allowed_top)
+                if extra_top:
+                    raise ValueError(
+                        f"ambiguous JSON mixing '{wrapper_kind}' wrapper with key(s): {', '.join(extra_top)}"
+                    )
                 wrapped = doc[wrapper_kind]
                 if not isinstance(wrapped, list) or len(wrapped) != 1:
                     raise ValueError(f"{wrapper_kind} wrapper must contain exactly 1 object")
@@ -525,11 +555,21 @@ def parse_aws_json(doc: Any, egress: bool = False) -> list[Rule]:
             raise ValueError("SecurityGroups wrapper object must contain 'IpPermissions' or 'IpPermissionsEgress'")
 
         if has_entries:
+            extra_nacl_doc = sorted(set(doc.keys()) - _AWS_NACL_DOC_ALLOWED)
+            if extra_nacl_doc:
+                raise ValueError(
+                    f"ambiguous AWS NACL JSON containing unsupported key(s): {', '.join(extra_nacl_doc)}"
+                )
             if not isinstance(doc["Entries"], list):
                 raise ValueError("AWS NACL Entries must be a list")
             return _parse_aws_nacl(doc["Entries"], eg)
 
         if has_sg:
+            extra_sg_doc = sorted(set(doc.keys()) - _AWS_SG_DOC_ALLOWED)
+            if extra_sg_doc:
+                raise ValueError(
+                    f"ambiguous AWS SG JSON containing unsupported key(s): {', '.join(extra_sg_doc)}"
+                )
             sg_key = "IpPermissionsEgress" if eg else "IpPermissions"
             other_sg_key = "IpPermissions" if eg else "IpPermissionsEgress"
             if sg_key not in doc:
@@ -567,8 +607,8 @@ def _strip_inline_comment(raw: str, lineno: int) -> str:
     """Strip spaced '#' or '!' inline comments; reject unspaced '#' or '!' attached to tokens."""
     for idx, ch in enumerate(raw):
         if ch in {"#", "!"}:
-            if idx > 0 and not raw[idx - 1].isspace():
-                raise ValueError(f"line {lineno}: inline '{ch}' comment must be preceded by whitespace")
+            if idx > 0 and raw[idx - 1] not in {" ", "\t"}:
+                raise ValueError(f"line {lineno}: inline '{ch}' comment must be preceded by ASCII whitespace")
             return raw[:idx]
     return raw
 
@@ -620,7 +660,7 @@ def _validate_cisco_id(token: str, lineno: int, label: str) -> int:
 
 def _is_cisco_remark_line(raw: str, lineno: int) -> bool:
     """Return True for valid Cisco remark lines before inline-comment stripping; reject bad IDs."""
-    raw_tokens = raw.split()
+    raw_tokens = split_ascii_tokens(raw)
     if not raw_tokens:
         return False
     rl = [tok.lower() for tok in raw_tokens]
@@ -680,13 +720,13 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
     has_bare_rules = False
 
     for lineno, raw in enumerate(strict_lines, 1):
-        lead = raw.lstrip()
+        lead = raw.lstrip(" \t")
         if not lead or lead[0] in {"#", "!"}:
             continue
         if _is_cisco_remark_line(raw, lineno):
             continue
         stripped = _strip_inline_comment(raw, lineno)
-        tokens = stripped.split()
+        tokens = split_ascii_tokens(stripped)
         if not tokens:
             continue
         lower = [tok.lower() for tok in tokens]
@@ -773,7 +813,9 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
         port_tokens = tokens[nxt:]
         if port_tokens:
             port_low = [tok.lower() for tok in port_tokens]
-            if (strict_cisco or (is_cisco and proto_tok_low in {"ip", "ipv6"})) and port_low == ["any"]:
+            if (strict_cisco or (is_cisco and proto_tok_low != "any" and proto_span not in L4_PORT_SPANS)) and (
+                port_low == ["any"]
+            ):
                 raise ValueError(f"line {lineno}: Cisco IOS rules do not accept trailing 'any' port tokens")
             if port_low != ["any"] and proto_span not in L4_PORT_SPANS:
                 raise ValueError(f"line {lineno}: destination ports are only valid for TCP/UDP rules")

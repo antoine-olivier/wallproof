@@ -15,7 +15,13 @@ from .parsers import make_rule, net_range, parse_proto, port_span
 
 _IPT_START_TOKENS: frozenset[str] = frozenset({"-A", "-P", "-I", "-D", "-R", "-N", "-F", "-X"})
 _KNOWN_IPT_TABLES: frozenset[str] = frozenset({"filter", "nat", "mangle", "raw", "security"})
-_BUILTIN_FILTER_CHAINS: frozenset[str] = frozenset({"INPUT", "FORWARD", "OUTPUT"})
+_BUILTIN_CHAINS_BY_TABLE: dict[str, frozenset[str]] = {
+    "filter": frozenset({"INPUT", "FORWARD", "OUTPUT"}),
+    "nat": frozenset({"PREROUTING", "INPUT", "OUTPUT", "POSTROUTING"}),
+    "mangle": frozenset({"PREROUTING", "INPUT", "FORWARD", "OUTPUT", "POSTROUTING"}),
+    "raw": frozenset({"PREROUTING", "OUTPUT"}),
+    "security": frozenset({"INPUT", "FORWARD", "OUTPUT"}),
+}
 _IPT_REJECT_V4: frozenset[str] = frozenset({
     "icmp-net-unreachable",
     "icmp-host-unreachable",
@@ -38,25 +44,29 @@ _IPT_REJECT_V6: frozenset[str] = frozenset({
 _IPT_REJECT_TCP: frozenset[str] = frozenset({"tcp-reset"})
 
 
-def _tokenize_iptables_line(raw: str, lineno: int) -> list[str]:
-    """Tokenize an iptables-save line matching iptables-restore double-quote semantics strictly.
+def _tokenize_iptables_line(raw: str, lineno: int) -> tuple[list[str], bool]:
+    """Tokenize an iptables-save line strictly on ASCII space/tab and double-quote semantics.
 
-    Unlike POSIX shlex, upstream iptables-restore (xshared.c) recognizes only double quotes
-    (`"`), not single quotes (`'`) or unquoted backslashes (`\\`). Failing closed on unquoted
-    `\\`, unquoted `'`, glued quotes, unknown escapes, or unspaced `#` closes tokenizer
-    differential smuggling attacks completely.
+    Returns `(tokens, first_was_quoted)` so structural directives (`*table`, `:CHAIN`, `-A`,
+    `COMMIT`) cannot be smuggled inside quotes. Unlike POSIX shlex, upstream iptables-restore
+    (xshared.c) splits only on ASCII `' '` and `'\\t'` and recognizes only double quotes (`"`).
+    Failing closed on non-ASCII/control whitespace, unquoted `\\`/`'`, glued quotes, unknown
+    escapes, or unspaced `#` closes tokenizer differential smuggling completely.
     """
     tokens: list[str] = []
+    first_was_quoted = False
     idx = 0
     n = len(raw)
     while idx < n:
-        while idx < n and raw[idx].isspace():
+        while idx < n and raw[idx] in {" ", "\t"}:
             idx += 1
         if idx >= n:
             break
         if raw[idx] == "#":
             break
         if raw[idx] == '"':
+            if not tokens:
+                first_was_quoted = True
             idx += 1
             buf: list[str] = []
             closed = False
@@ -76,32 +86,34 @@ def _tokenize_iptables_line(raw: str, lineno: int) -> list[str]:
                 idx += 1
             if not closed:
                 raise ValueError(f"line {lineno}: unclosed double quote in iptables-save line")
-            if idx < n and not raw[idx].isspace():
+            if idx < n and raw[idx] not in {" ", "\t"}:
                 raise ValueError(f"line {lineno}: trailing text attached to closing quote in iptables-save line")
             tokens.append("".join(buf))
             continue
 
         start = idx
-        while idx < n and not raw[idx].isspace():
+        while idx < n and raw[idx] not in {" ", "\t"}:
             ch = raw[idx]
             if ch == "#":
-                raise ValueError(f"line {lineno}: inline '#' comment must be preceded by whitespace")
+                raise ValueError(f"line {lineno}: inline '#' comment must be preceded by ASCII whitespace")
             if ch in {"\\", "'", '"'}:
                 raise ValueError(
                     f"line {lineno}: unsupported unquoted '{ch}' in iptables-save line (use double quotes)"
                 )
+            if ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F:
+                raise ValueError(f"line {lineno}: unsupported control or non-ASCII whitespace U+{ord(ch):04X}")
             idx += 1
         tokens.append(raw[start:idx])
-    return tokens
+    return tokens, first_was_quoted
 
 
 def looks_like_iptables(cleaned_text: str) -> bool:
     """Return True if non-empty, non-comment policy text uses iptables-save syntax."""
     for raw in cleaned_text.replace("\r\n", "\n").split("\n"):
-        stripped = raw.strip()
+        stripped = raw.strip(" \t")
         if not stripped or stripped.startswith("#"):
             continue
-        first = stripped.split(None, 1)[0]
+        first = stripped.split(" ", 1)[0].split("\t", 1)[0]
         if first.startswith(("*", ":", "[")) or first in _IPT_START_TOKENS or first == "COMMIT":
             return True
         return False
@@ -340,13 +352,15 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
     rules: list[Rule] = []
 
     for lineno, raw in enumerate(split_strict_lines(cleaned), 1):
-        stripped = raw.strip()
+        stripped = raw.strip(" \t")
         if not stripped or stripped.startswith("#"):
             continue
 
-        tokens = _tokenize_iptables_line(raw, lineno)
+        tokens, first_was_quoted = _tokenize_iptables_line(raw, lineno)
         if not tokens:
             continue
+        if first_was_quoted:
+            raise ValueError(f"line {lineno}: iptables-save structural directives cannot be quoted")
 
         if len(tokens) == 1 and tokens[0].startswith("*"):
             if current_table is not None:
@@ -387,20 +401,21 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
                 raise ValueError(
                     f"line {lineno}: invalid chain policy '{pol}' on ':{chain_name}' in '*{current_table}'"
                 )
+            builtin_chains = _BUILTIN_CHAINS_BY_TABLE[current_table]
+            if chain_name not in builtin_chains and pol != "-":
+                raise ValueError(
+                    f"line {lineno}: custom chain ':{chain_name}' in '*{current_table}' cannot have policy '{pol}'"
+                )
+            if chain_name in builtin_chains and pol == "-":
+                raise ValueError(
+                    f"line {lineno}: built-in chain ':{chain_name}' in '*{current_table}' requires ACCEPT or DROP"
+                )
             if current_table != "filter":
                 if pol == "DROP":
                     raise ValueError(
                         f"line {lineno}: unsupported DROP policy in non-filter table '*{current_table}'"
                     )
                 continue
-            if chain_name not in _BUILTIN_FILTER_CHAINS and pol != "-":
-                raise ValueError(
-                    f"line {lineno}: custom chain ':{chain_name}' cannot have built-in policy '{pol}'"
-                )
-            if chain_name in _BUILTIN_FILTER_CHAINS and pol == "-":
-                raise ValueError(
-                    f"line {lineno}: built-in filter chain ':{chain_name}' must have ACCEPT or DROP policy"
-                )
             if chain_name == target_chain:
                 if pol == "-":
                     raise ValueError(f"line {lineno}: target chain '{target_chain}' has no built-in policy")

@@ -69,10 +69,19 @@ def fmt_witness(
     proto_str = PNAME.get(proto, str(proto))
 
     def format_decision(rules: list[FamilyRule], idx: int, default_allow: bool) -> str:
+        if not isinstance(rules, (list, tuple)):
+            raise ValueError(f"expected family rule sequence for witness, got {type(rules).__name__}")
         if idx < -1 or idx >= len(rules):
             raise ValueError(f"witness rule index {idx} out of bounds for {len(rules)} rules")
         if idx >= 0:
-            rid, allow, _ = rules[idx]
+            rid, allow, (rpr, rpt, rsrc, rdst) = rules[idx]
+            if not (
+                rpr[0] <= proto < rpr[1]
+                and rpt[0] <= port < rpt[1]
+                and rsrc[0] <= src_int < rsrc[1]
+                and rdst[0] <= dst_int < rdst[1]
+            ):
+                raise ValueError(f"witness packet does not match referenced rule {rid} at index {idx}")
         else:
             rid, allow = "(def)", default_allow
         return f"{'ALLOW' if allow else 'DENY'} {rid}"
@@ -176,8 +185,9 @@ def run_shadow(rules: list[Rule], max_states: int = 100000) -> list[dict[str, An
     dead: list[dict[str, Any]] = []
     last_idx = len(rules) - 1
     full_policy_box = ((0, 256), (0, 65536), None, None)
+    builtin_ipt_policies = {"IPT:INPUT:POLICY", "IPT:FORWARD:POLICY", "IPT:OUTPUT:POLICY"}
     for idx, (rid, _allow, rule_af, rule_box) in enumerate(rules):
-        if idx == last_idx and rule_box == full_policy_box and rid.startswith("IPT:") and rid.endswith(":POLICY"):
+        if idx == last_idx and rule_box == full_policy_box and rid in builtin_ipt_policies:
             # Built-in netfilter terminal chain policy is a mandatory fallback, never a deletable rule.
             continue
         key = f"{idx}\0{rid}"

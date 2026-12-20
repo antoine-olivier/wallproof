@@ -100,11 +100,6 @@ PORT_PROTOS: dict[str, frozenset[int]] = {
 
 L4_PORT_SPANS: frozenset[Span] = frozenset({(6, 7), (17, 18)})
 
-# Exotic control/Unicode line breaks split by str.splitlines() but ignored by C fgets().
-_FORBIDDEN_LINE_SEPS: frozenset[str] = frozenset(
-    {"\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"}
-)
-
 # Stateful or L3-option keywords outside our stateless 4-tuple model; must fail closed.
 UNSUP: frozenset[str] = frozenset({
     "established",
@@ -186,19 +181,56 @@ def validate_policy_text(text: str) -> str:
 
 
 def split_strict_lines(text: str) -> list[str]:
-    """Split policy text strictly on LF/CRLF; fail closed on exotic Unicode/control separators.
+    """Split policy text strictly on LF/CRLF; fail closed on control or non-ASCII whitespace.
 
-    Python's str.splitlines() splits on form feed (\\x0c), \\x1c-\\x1e, NEL (\\x85), U+2028,
-    U+2029, and bare \\r, whereas C fgets()-based parsers (iptables-restore) split only on \\n.
-    Rejecting those separators prevents Trojan-line comment smuggling and SARIF line skew.
+    Python's str.splitlines(), str.split(), and str.isspace() accept exotic line breaks
+    (\\x0b-\\x0c, \\x1c-\\x1e, \\x85, U+2028, U+2029, bare \\r) AND non-ASCII/control whitespace
+    (NBSP U+00A0, \\x1f, U+2000-U+200A, U+3000), whereas C parsers (iptables-restore) split
+    strictly on '\\n' and ASCII space/tab. Failing closed prevents comment/argument smuggling.
     """
-    for ch in _FORBIDDEN_LINE_SEPS:
-        if ch in text:
-            raise ValueError(f"unsupported control or Unicode line separator U+{ord(ch):04X} in policy input")
     normalized = text.replace("\r\n", "\n")
-    if "\r" in normalized:
-        raise ValueError("bare carriage return '\\r' is not allowed in policy input")
+    for ch in normalized:
+        if ch in {" ", "\t", "\n"}:
+            continue
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or ch.isspace():
+            raise ValueError(f"unsupported control or non-ASCII whitespace U+{code:04X} in policy input")
     return normalized.split("\n")
+
+
+def split_ascii_tokens(line: str) -> list[str]:
+    """Split a line strictly on ASCII spaces and tabs (matching C parsers, never Unicode isspace)."""
+    tokens: list[str] = []
+    idx = 0
+    n = len(line)
+    while idx < n:
+        while idx < n and line[idx] in {" ", "\t"}:
+            idx += 1
+        if idx >= n:
+            break
+        start = idx
+        while idx < n and line[idx] not in {" ", "\t"}:
+            idx += 1
+        tokens.append(line[start:idx])
+    return tokens
+
+
+def _validate_rule_id(rid: Any, label: str) -> None:
+    """Validate that a rule identifier is a non-blank UTF-8-encodable string (no surrogates)."""
+    if not isinstance(rid, str):
+        raise ValueError(f"{label}: rule id must be str, got {type(rid).__name__}")
+    if not rid.strip():
+        raise ValueError(f"{label}: rule id must be non-blank")
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in rid):
+        raise ValueError(f"{label}: rule id contains invalid Unicode surrogate")
+
+
+def _validate_icmp_family(proto: Span, fam: int, rid: str) -> None:
+    """Reject ICMPv4 on IPv6 and ICMPv6 on IPv4 across direct Python APIs."""
+    if proto == (1, 2) and fam == 6:
+        raise ValueError(f"rule {rid}: ICMPv4 protocol (1) is not valid in IPv6")
+    if proto == (58, 59) and fam == 4:
+        raise ValueError(f"rule {rid}: ICMPv6 protocol (58) is not valid in IPv4")
 
 
 def validate_raw_rules(rules: list[Rule]) -> None:
@@ -209,8 +241,7 @@ def validate_raw_rules(rules: list[Rule]) -> None:
         if type(item) is not tuple or len(item) != 4:
             raise ValueError(f"rule[{idx}]: expected 4-tuple (id, allow, af, box)")
         rid, allow, fam, box = item
-        if not isinstance(rid, str):
-            raise ValueError(f"rule[{idx}]: rule id must be str, got {type(rid).__name__}")
+        _validate_rule_id(rid, f"rule[{idx}]")
         if type(allow) is not bool:
             raise ValueError(f"rule {rid}: allow must be strict bool, got {type(allow).__name__}")
         if type(fam) is not int or fam not in {0, 4, 6}:
@@ -226,6 +257,7 @@ def validate_raw_rules(rules: list[Rule]) -> None:
                 raise ValueError(f"rule {rid}: invalid half-open span ({lo!r}, {hi!r}) on dim {dim}")
         if port != (0, 65536) and proto not in L4_PORT_SPANS:
             raise ValueError(f"rule {rid}: destination ports are only valid for TCP/UDP")
+        _validate_icmp_family(proto, fam, rid)
         ip_limit = 1 << (32 if fam == 4 else 128)
         for dim, span in ((2, src), (3, dst)):
             if span is None:
@@ -250,8 +282,7 @@ def validate_family_rules(rules: list[FamilyRule] | tuple[FamilyRule, ...], af: 
         if type(item) is not tuple or len(item) != 3:
             raise ValueError(f"rule[{idx}]: expected 3-tuple (id, allow, box)")
         rid, allow, box = item
-        if not isinstance(rid, str):
-            raise ValueError(f"rule[{idx}]: rule id must be str, got {type(rid).__name__}")
+        _validate_rule_id(rid, f"rule[{idx}]")
         if type(allow) is not bool:
             raise ValueError(f"expected boolean for rule {rid} allow, got {type(allow).__name__}: {allow!r}")
         if type(box) is not tuple or len(box) != 4:
@@ -266,3 +297,4 @@ def validate_family_rules(rules: list[FamilyRule] | tuple[FamilyRule, ...], af: 
                 raise ValueError(f"rule {rid}: invalid half-open span ({lo}, {hi}) on dim {dim}")
         if box[1] != (0, 65536) and box[0] not in L4_PORT_SPANS:
             raise ValueError(f"rule {rid}: destination ports are only valid for TCP/UDP")
+        _validate_icmp_family(box[0], af_val, rid)
