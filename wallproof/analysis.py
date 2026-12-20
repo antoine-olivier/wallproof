@@ -197,7 +197,7 @@ def run_verify(
             fa = family_rules([spec_rule] + rules, af)
             fb = family_rules(rules, af)
             res = diff_family(fa, fb, def_allow, def_allow, af, remaining_states)
-            remaining_states -= res["states"]
+            remaining_states -= max(1, res["states"])
             violations += res["tightened"] if want else res["leaked"]
             if witness is None:
                 raw_w = res["tight_witness"] if want else res["leak_witness"]

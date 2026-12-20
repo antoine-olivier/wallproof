@@ -1360,6 +1360,14 @@ class AlgebraicAndPropertyFuzzingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             wallproof.diff_family([("R1", True, ((6, 6), (0, 65536), (0, 1), (0, 1)))], [], False, False, 4)
 
+        # Cumulative run_verify budget cannot be bypassed by 0-state leaf specs
+        leaf_pol = wallproof.parse_policy("allow any any4 any4\n" * 500)
+        leaf_specs = wallproof.parse_policy("allow any any4 any4\n" * 200)
+        t0 = time.perf_counter()
+        with self.assertRaises(wallproof.BudgetExceeded):
+            wallproof.run_verify(leaf_pol, leaf_specs, max_states=5)
+        self.assertLess(time.perf_counter() - t0, 0.25)
+
     def test_adversarial_parser_fuzzing_1500_mutated_inputs_never_crash_unhandled(self) -> None:
         rng = random.Random(2026)
         seeds = [

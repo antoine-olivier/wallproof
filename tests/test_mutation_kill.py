@@ -1,7 +1,7 @@
 """Deterministic in-memory AST self-mutation testing suite (100% real-suite kill-rate gate).
 
 Proves that wallproof's REAL test suite (zero private helper checks) is genuinely non-circular:
-34 surgical semantic bugs are injected across ALL 8 production modules in memory (zero files
+35 surgical semantic bugs are injected across ALL 8 production modules in memory (zero files
 touched on disk), and every single mutant must be KILLED by real `unittest.TestCase` methods
 dynamically loaded from the main test suite (0 surviving mutants allowed).
 """
@@ -240,6 +240,16 @@ def _swap_verify_violation_polarity(fn: ast.FunctionDef) -> bool:
     return False
 
 
+def _drop_verify_leaf_budget_floor(fn: ast.FunctionDef) -> bool:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id == "remaining_states":
+            if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) and node.value.func.id == "max":
+                if len(node.value.args) == 2:
+                    node.value = node.value.args[1]
+                    return True
+    return False
+
+
 def _disable_net_range_hostmask_guard(fn: ast.FunctionDef) -> bool:
     for node in ast.walk(fn):
         if isinstance(node, ast.If) and isinstance(node.test, ast.BinOp) and isinstance(node.test.op, ast.BitAnd):
@@ -411,8 +421,8 @@ def _disable_cli_chain_requires_iptables(fn: ast.FunctionDef) -> bool:
 
 
 class SelfMutationKillRateTests(unittest.TestCase):
-    def test_34_surgical_ast_mutants_across_all_8_modules_killed_by_real_suite(self) -> None:
-        """Verify 34/34 injected semantic bugs across ALL 8 production modules are killed by real tests."""
+    def test_35_surgical_ast_mutants_across_all_8_modules_killed_by_real_suite(self) -> None:
+        """Verify 35/35 injected semantic bugs across ALL 8 production modules are killed by real tests."""
         mutants: list[
             tuple[
                 str,
@@ -488,6 +498,10 @@ class SelfMutationKillRateTests(unittest.TestCase):
              _disable_first_if_raising_value_error,
              "tests.test_precision_hostile", "EmptyInputContractTests",
              "test_empty_verify_specs_fails_loudly_to_prevent_vacuous_pass"),
+            ("M35_analysis_verify_budget", mod_analysis, "analysis.py", "run_verify",
+             _drop_verify_leaf_budget_floor,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_10_p2_version_sarif_metadata_cisco_ports_cli_guards_and_direct_span_validation"),
             # parsers.py (8)
             ("M16_parsers_hostmask", mod_parsers, "parsers.py", "net_range",
              _disable_net_range_hostmask_guard,
