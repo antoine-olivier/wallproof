@@ -396,7 +396,7 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
             if any(quoted):
                 raise ValueError(f"line {lineno}: iptables chain policy declaration cannot contain quoted tokens")
             chain_name = head[1:]
-            if not chain_name or len(tokens) < 2 or len(tokens) > 3:
+            if not chain_name or chain_name.startswith("-") or len(tokens) < 2 or len(tokens) > 3:
                 raise ValueError(f"line {lineno}: malformed iptables chain declaration")
             pol = tokens[1]
             if len(tokens) == 3:
@@ -445,8 +445,10 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
             head = tokens[0]
 
         if head == "-A":
+            if quoted[0] or (len(quoted) > 1 and quoted[1]):
+                raise ValueError(f"line {lineno}: iptables-save '-A' directive and chain name cannot be quoted")
             expect_comment_val = False
-            for tok, is_q in zip(tokens, quoted):
+            for tok, is_q in zip(tokens[2:], quoted[2:]):
                 if expect_comment_val:
                     expect_comment_val = False
                     continue

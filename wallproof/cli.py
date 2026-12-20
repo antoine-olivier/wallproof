@@ -32,12 +32,24 @@ _CLI_EPILOG = """examples:
 """
 
 
+def _positive_int_arg(raw: str) -> int:
+    """Parse a strictly positive integer CLI flag on every occurrence (prevents override masking)."""
+    try:
+        val = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {raw!r}") from None
+    if val <= 0:
+        raise argparse.ArgumentTypeError("--max-states must be a positive integer")
+    return val
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="wallproof",
         description="Exact IPv4/IPv6 firewall equivalence, shadowing, and security invariant prover.",
         epilog=_CLI_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     parser.add_argument("cmd", choices=["diff", "shadow", "verify", "demo"])
@@ -74,7 +86,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--max-states",
-        type=int,
+        type=_positive_int_arg,
         default=100000,
         help="Positive FDD state budget (default: 100000).",
     )

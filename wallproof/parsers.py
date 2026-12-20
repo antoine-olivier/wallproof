@@ -150,6 +150,8 @@ def parse_proto(token: Any, allow_minus_one: bool = False, aws_mode: bool = Fals
     """Parse a protocol name or canonical numeric ID (0..255, no leading zeros) into a span."""
     if isinstance(token, bool) or not isinstance(token, (str, int)):
         raise ValueError(f"invalid protocol: {token!r}")
+    if isinstance(token, str) and not token.isascii():
+        raise ValueError(f"protocol token must be ASCII: {token!r}")
     key = str(token).lower()
     if key == "-1" and not (allow_minus_one or aws_mode):
         raise ValueError(f"invalid protocol: {token}")
@@ -168,6 +170,8 @@ def parse_proto(token: Any, allow_minus_one: bool = False, aws_mode: bool = Fals
 
 def _port_number(token: str, proto: Span | None = None) -> int:
     """Resolve a Cisco named port or canonical ASCII base-10 integer string (no leading zeros)."""
+    if not isinstance(token, str) or not token.isascii():
+        raise ValueError(f"port token must be ASCII: {token!r}")
     key = token.lower()
     if key in PORTS:
         if proto is not None and proto in L4_PORT_SPANS:
@@ -185,6 +189,9 @@ def _port_number(token: str, proto: Span | None = None) -> int:
 
 def parse_port(tokens: list[str], cisco_only: bool = False, proto: Span | None = None) -> Span:
     """Parse empty/any, single port, a-b range, or Cisco eq/gt/lt/range port clauses."""
+    require_strict_bool(cisco_only, "cisco_only")
+    if not isinstance(tokens, (list, tuple)) or any(not isinstance(tok, str) for tok in tokens):
+        raise ValueError(f"expected sequence of port strings, got {tokens!r}")
     if not tokens:
         return (0, 65536)
     if [tok.lower() for tok in tokens] == ["any"]:
@@ -246,9 +253,16 @@ def parse_addr(
     bare IPv4 tokens represent single `/32` hosts without wildcard masks.
     """
     _ = is_src
-    if idx >= len(tokens):
+    require_strict_bool(cisco, "cisco")
+    if not isinstance(tokens, (list, tuple)) or any(not isinstance(t, str) for t in tokens):
+        raise ValueError(f"expected sequence of address token strings, got {tokens!r}")
+    idx_val = require_strict_int(idx, "idx")
+    if idx_val < 0 or idx_val >= len(tokens):
         raise ValueError("missing address token")
+    idx = idx_val
 
+    if not tokens[idx].isascii():
+        raise ValueError(f"address token must be ASCII: {tokens[idx]!r}")
     tok = tokens[idx].lower()
     if tok in _ANY_FAMILY:
         return None, _ANY_FAMILY[tok], idx + 1
@@ -370,8 +384,8 @@ def _parse_aws_nacl(entries: list[Any], egress: bool) -> list[Rule]:
 
     Validates EVERY entry in the file (both ingress and egress) so malformed rules in the
     non-selected direction never fail silently. Enforces RuleNumber uniqueness per
-    `(egress, RuleNumber, ip_family)`, matching real dual-stack AWS exports where both IPv4
-    and IPv6 carry a default RuleNumber 32767 entry.
+    `(egress, RuleNumber)`, while allowing both IPv4 and IPv6 to carry the AWS default
+    RuleNumber 32767 entry.
     """
     filtered: list[tuple[int, int, Rule]] = []
     seen_keys: set[tuple[bool, int, int]] = set()
@@ -529,6 +543,8 @@ def _parse_aws_sg(perms: list[Any], egress: bool, allow_dynamic_refs: bool = Fal
             extra_v4 = sorted(set(rng.keys()) - _AWS_V4_RANGE_KEYS)
             if extra_v4:
                 raise ValueError(f"AWS SG IpRanges entry contains unsupported key(s): {', '.join(extra_v4)}")
+            if "Description" in rng and not isinstance(rng["Description"], str):
+                raise ValueError("AWS SG IpRanges Description must be a string")
             rules.append(
                 make_rule(
                     f"SG#{perm_idx}.{rng_idx}",
@@ -546,6 +562,8 @@ def _parse_aws_sg(perms: list[Any], egress: bool, allow_dynamic_refs: bool = Fal
             extra_v6 = sorted(set(rng.keys()) - _AWS_V6_RANGE_KEYS)
             if extra_v6:
                 raise ValueError(f"AWS SG Ipv6Ranges entry contains unsupported key(s): {', '.join(extra_v6)}")
+            if "Description" in rng and not isinstance(rng["Description"], str):
+                raise ValueError("AWS SG Ipv6Ranges Description must be a string")
             rules.append(
                 make_rule(
                     f"SG#{perm_idx}.{offset + rng_idx}",
@@ -815,6 +833,8 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
         tokens = split_ascii_tokens(stripped)
         if not tokens:
             continue
+        if any(not tok.isascii() for tok in tokens):
+            raise ValueError(f"line {lineno}: non-ASCII characters are not allowed in firewall rule tokens")
         lower = [tok.lower() for tok in tokens]
 
         if lower[0] in {"ip", "ipv6"} and len(lower) >= 2 and lower[1] == "access-list":

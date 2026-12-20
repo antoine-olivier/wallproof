@@ -91,10 +91,18 @@ def _normalize_uri(path_str: str) -> str:
     return urllib.parse.quote(path.as_posix(), safe="/-._~")
 
 
-def _extract_ipt_line(rule_desc: str) -> int | None:
+def _extract_ipt_line(rule_desc: str, allow_decision_prefix: bool = False) -> int | None:
     """Extract an exact 1-based source line number when a rule ID is line-indexed (IPT#<line>)."""
-    parts = rule_desc.split() if rule_desc else []
-    token = parts[-1] if parts else ""
+    if not isinstance(rule_desc, str) or not rule_desc:
+        return None
+    token = rule_desc
+    if allow_decision_prefix:
+        if token.startswith("ALLOW "):
+            token = token[6:]
+        elif token.startswith("DENY "):
+            token = token[5:]
+        else:
+            return None
     match = _IPT_LINE_RE.match(token)
     if match:
         line_no = int(match.group(1))
@@ -135,7 +143,7 @@ def build_sarif(
             af = fam["af"]
             if fam["leaked"] > 0 and fam["leak_info"]:
                 info = fam["leak_info"]
-                line_no = _extract_ipt_line(info.get("new", ""))
+                line_no = _extract_ipt_line(info.get("new", ""), allow_decision_prefix=True)
                 results.append({
                     "ruleId": "WP001",
                     "ruleIndex": 0,
@@ -157,7 +165,7 @@ def build_sarif(
                 })
             if fam["tightened"] > 0 and fam["tight_info"]:
                 info = fam["tight_info"]
-                line_no = _extract_ipt_line(info.get("new", ""))
+                line_no = _extract_ipt_line(info.get("new", ""), allow_decision_prefix=True)
                 results.append({
                     "ruleId": "WP002",
                     "ruleIndex": 1,
@@ -183,7 +191,7 @@ def build_sarif(
             if not item["passed"]:
                 info = item["witness"]
                 pkt_desc = f" -> {info['packet']} ({info['new']})" if info else ""
-                line_no = _extract_ipt_line(info.get("new", "")) if info else None
+                line_no = _extract_ipt_line(info.get("new", ""), allow_decision_prefix=True) if info else None
                 results.append({
                     "ruleId": "WP003",
                     "ruleIndex": 2,
