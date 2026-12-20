@@ -103,7 +103,7 @@ def _format_diff_family(fam: dict[str, Any], egress: bool = False) -> str:
         cidr_label = "Dest CIDRs" if egress else "CIDRs"
         summary = _format_cidr_summary(fam["leaked_cidrs"], bool(fam.get("leaked_cidrs_truncated")))
         line += f"\n    {cidr_label}: {summary}"
-    elif fam["tight_cidrs"]:
+    if fam["tight_cidrs"]:
         cidr_label = "Tight Dest CIDRs" if egress else "Tight CIDRs"
         summary = _format_cidr_summary(fam["tight_cidrs"], bool(fam.get("tight_cidrs_truncated")))
         line += f"\n    {cidr_label}: {summary}"
@@ -128,6 +128,23 @@ def _read_policy_text(path: str) -> str:
         return raw.decode("utf-8")
     except UnicodeDecodeError as err:
         raise ValueError(f"invalid UTF-8 in policy file {path}: {err}") from None
+
+
+def _validate_output_paths(
+    input_files: list[str],
+    svg_path: str | None,
+    sarif_path: str | None,
+) -> None:
+    """Reject CLI output paths that would overwrite an input policy file or collide with each other."""
+    input_resolved = {pathlib.Path(path).resolve() for path in input_files}
+    svg_resolved = pathlib.Path(svg_path).resolve() if svg_path is not None else None
+    sarif_resolved = pathlib.Path(sarif_path).resolve() if sarif_path is not None else None
+    if svg_resolved is not None and svg_resolved in input_resolved:
+        raise ValueError(f"--svg output path must not overwrite an input file: {svg_path}")
+    if sarif_resolved is not None and sarif_resolved in input_resolved:
+        raise ValueError(f"--sarif output path must not overwrite an input file: {sarif_path}")
+    if svg_resolved is not None and sarif_resolved is not None and svg_resolved == sarif_resolved:
+        raise ValueError(f"--svg and --sarif must write to distinct paths: {svg_path}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -175,6 +192,7 @@ def main(argv: list[str] | None = None) -> int:
         sarif_shadow_target = None
 
     try:
+        _validate_output_paths(files, args.svg, args.sarif)
         raw_texts = [_read_policy_text(path) for path in files]
         is_ipt = [looks_like_iptables(txt.lstrip("\ufeff")) for txt in raw_texts]
         if args.chain is not None:
@@ -233,7 +251,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, indent=2) if args.json else "\n".join(lines))
         return exit_code
     except BudgetExceeded:
-        print("INCONCLUSIVE: state budget exceeded; raise --max-states", file=sys.stderr)
+        msg = "INCONCLUSIVE: state budget exceeded; raise --max-states"
+        if args.json:
+            print(json.dumps({"verdict": "INCONCLUSIVE", "error": msg}, indent=2))
+        print(msg, file=sys.stderr)
         return 3
     except (OSError, ValueError) as err:
         print(f"ERROR: {err}", file=sys.stderr)

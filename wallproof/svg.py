@@ -28,19 +28,19 @@ def _format_span(lo: int, hi: int, limit: int, names: dict[int, str] | None = No
 
 
 def _format_volume(count: int) -> str | int:
-    """Compact huge IPv6 packet volumes as exact powers of 2 or scientific notation."""
+    """Compact huge IPv6 packet volumes as exact powers of 2 or explicitly approximate notation."""
     if count <= 10**12:
         return count
     if not count & (count - 1):
         return f"2^{count.bit_length() - 1}"
-    return f"{count:.2e}"
+    return f"~{count:.2e}"
 
 
 def _svg_rect(x: int, y: int, width: int, height: int, fill: str, rx: int = 5) -> str:
     return f'<rect x="{x}" y="{y}" width="{width}" height="{height}" rx="{rx}" fill="{fill}"/>'
 
 
-_XML_ILLEGAL_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_XML_ILLEGAL_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 
 
 def _clip_middle(text: str, limit: int) -> str:
@@ -67,6 +67,57 @@ def _svg_cell(x: int, y: int, box_width: int, status: str | None) -> str:
     )
 
 
+def _fit_witness_packet(packet: str, limit: int = 100) -> str:
+    """Fit `WITNESS : <packet>` inside `limit` chars without ever clipping the trailing `/proto`."""
+    prefix = "WITNESS : "
+    full = prefix + packet
+    if len(full) <= limit:
+        return full
+    if " -> " in packet and "/" in packet:
+        src_part, rest = packet.split(" -> ", 1)
+        dst_body, proto_tail = rest.rsplit("/", 1)
+        port_tail = ""
+        if "]:" in dst_body:
+            dst_addr, port_num = dst_body.rsplit("]:", 1)
+            dst_addr += "]"
+            port_tail = f":{port_num}"
+        elif ":" in dst_body and dst_body.count(":") == 1:
+            dst_addr, port_num = dst_body.rsplit(":", 1)
+            port_tail = f":{port_num}"
+        else:
+            dst_addr = dst_body
+        tail = f"{port_tail}/{proto_tail}"
+        avail = limit - len(prefix) - len(" -> ") - len(tail)
+        if avail >= 12:
+            half = avail // 2
+            return f"{prefix}{_clip_middle(src_part, half)} -> {_clip_middle(dst_addr, avail - half)}{tail}"
+    return _clip_middle(full, limit)
+
+
+def _fit_summary_line(prefix: str, cidrs: list[str], truncated: bool, limit: int = 100) -> str:
+    """Build a summary line <= `limit` chars while preserving `(+N more)` and `(truncated)`."""
+    if not cidrs:
+        suffix = " (truncated)" if truncated else ""
+        return f"{prefix}none{suffix}"[:limit]
+    trunc_tag = " (truncated)" if truncated else ""
+    chosen: list[str] = []
+    for idx, cidr in enumerate(cidrs[:4]):
+        remaining = len(cidrs) - (idx + 1)
+        more_tag = f" (+{remaining} more)" if remaining > 0 else ""
+        candidate = prefix + ", ".join(chosen + [cidr]) + more_tag + trunc_tag
+        if len(candidate) <= limit:
+            chosen.append(cidr)
+        else:
+            break
+    if not chosen:
+        more_tag = f" (+{len(cidrs) - 1} more)" if len(cidrs) > 1 else ""
+        avail = max(8, limit - len(prefix) - len(more_tag) - len(trunc_tag))
+        return f"{prefix}{_clip_middle(cidrs[0], avail)}{more_tag}{trunc_tag}"
+    remaining = len(cidrs) - len(chosen)
+    more_tag = f" (+{remaining} more)" if remaining > 0 else ""
+    return f"{prefix}{', '.join(chosen)}{more_tag}{trunc_tag}"
+
+
 def render_svg(
     report: dict[str, Any],
     path: str | pathlib.Path,
@@ -79,23 +130,66 @@ def render_svg(
     axis_label = "Dest CIDR" if is_egress else "Source CIDR"
 
     # Collect LEAK boxes across all IP families before TIGHT boxes so IPv4 TIGHT never starves IPv6 LEAK.
-    leak_points: list[tuple[str, str, str]] = []
-    tight_points: list[tuple[str, str, str]] = []
+    leak_boxes_rec: list[tuple[str, int, tuple[int, int], tuple[int, int], tuple[int, int], str]] = []
+    tight_boxes_rec: list[tuple[str, int, tuple[int, int], tuple[int, int], tuple[int, int], str]] = []
+    leak_rows_all: list[tuple[int, int, int, str]] = []
+    tight_rows_all: list[tuple[int, int, int, str]] = []
+
     for fam in families:
+        af = fam["af"]
         for kind, box in fam["boxes"]:
             col_label = f"{_format_span(*box[1], 65536)}/{_format_span(*box[0], 256, PNAME)}"
-            target = leak_points if kind == "leak" else tight_points
-            for cidr in ip_cidrs(fam["af"], box[cidr_axis])[:8]:
-                target.append((kind, str(cidr), col_label))
-    points = leak_points + tight_points
+            rec = (kind, af, box[0], box[1], box[cidr_axis], col_label)
+            if kind == "leak":
+                leak_boxes_rec.append(rec)
+                row_target = leak_rows_all
+            else:
+                tight_boxes_rec.append(rec)
+                row_target = tight_rows_all
+            for net in ip_cidrs(af, box[cidr_axis])[:8]:
+                row_target.append((af, int(net.network_address), int(net.broadcast_address) + 1, str(net)))
 
-    cidrs = list(dict.fromkeys(cidr for _, cidr, _ in points))[:8]
-    cols = list(dict.fromkeys(col for _, _, col in points))[:6]
+    all_box_recs = leak_boxes_rec + tight_boxes_rec
+    unique_rows: list[tuple[int, int, int, str]] = []
+    seen_row_keys: set[tuple[int, str]] = set()
+    for row_item in leak_rows_all + tight_rows_all:
+        key = (row_item[0], row_item[3])
+        if key not in seen_row_keys:
+            seen_row_keys.add(key)
+            unique_rows.append(row_item)
 
+    unique_cols: list[tuple[str, tuple[int, int], tuple[int, int]]] = []
+    seen_col_labels: set[str] = set()
+    for _kind, _af, proto_sp, port_sp, _ip_sp, col_label in all_box_recs:
+        if col_label not in seen_col_labels:
+            seen_col_labels.add(col_label)
+            unique_cols.append((col_label, proto_sp, port_sp))
+
+    rows = unique_rows[:8]
+    cols_meta = unique_cols[:6]
+    cidrs = [row[3] for row in rows]
+    cols = [col[0] for col in cols_meta]
+    grid_truncated = len(unique_rows) > 8 or len(unique_cols) > 6
+
+    # Evaluate each (row CIDR, column Port/Proto) cell by exact 3D interval overlap across ALL
+    # collected boxes so CIDR containment (/32 in /24) and >8-CIDR box spans never render false OK.
     cell_map: dict[tuple[str, str], str] = {}
-    for kind, cidr, col in points:
-        prev = cell_map.get((cidr, col), kind)
-        cell_map[(cidr, col)] = kind if prev == kind else "both"
+    for r_af, r_lo, r_hi, r_str in rows:
+        for col_label, c_proto, c_port in cols_meta:
+            status: str | None = None
+            for b_kind, b_af, b_proto, b_port, (b_lo, b_hi), _b_col in all_box_recs:
+                if b_af != r_af:
+                    continue
+                if b_lo < r_hi and b_hi > r_lo:
+                    if b_proto[0] < c_proto[1] and b_proto[1] > c_proto[0]:
+                        if b_port[0] < c_port[1] and b_port[1] > c_port[0]:
+                            if status is None:
+                                status = b_kind
+                            elif status != b_kind:
+                                status = "both"
+                                break
+            if status is not None:
+                cell_map[(r_str, col_label)] = status
 
     col_width = 604 // max(1, len(cols))
     box_width = col_width - 8
@@ -107,20 +201,14 @@ def render_svg(
         (fam[key] for key in ("leak_info", "tight_info") for fam in families if fam[key]),
         None,
     )
-    all_cidrs = [c for f in families for c in f["leaked_cidrs"]] or [
-        c for f in families for c in f["tight_cidrs"]
-    ]
-    any_truncated = any(
-        f.get("leaked_cidrs_truncated") or f.get("tight_cidrs_truncated") for f in families
-    )
-    if all_cidrs:
-        cidr_summary = ", ".join(all_cidrs[:4])
-        if len(all_cidrs) > 4:
-            cidr_summary += f" (+{len(all_cidrs) - 4} more)"
-        if any_truncated:
-            cidr_summary += " (truncated)"
+    leaked_cidrs_all = [c for f in families for c in f["leaked_cidrs"]]
+    tight_cidrs_all = [c for f in families for c in f["tight_cidrs"]]
+    if leaked_cidrs_all:
+        shown_cidrs = leaked_cidrs_all
+        shown_truncated = any(f.get("leaked_cidrs_truncated") for f in families)
     else:
-        cidr_summary = "none"
+        shown_cidrs = tight_cidrs_all
+        shown_truncated = any(f.get("tight_cidrs_truncated") for f in families)
 
     div_fams = [f for f in families if f["leaked"] or f["tightened"]]
     if len(div_fams) > 1:
@@ -128,11 +216,12 @@ def render_svg(
             f"v{f['af']}: {_format_volume(f['leaked'])}L/{_format_volume(f['tightened'])}T"
             for f in div_fams
         ]
-        summary_line = f"SUMMARY : {', '.join(vol_parts)} | CIDRs: {cidr_summary}"
+        summary_prefix = f"SUMMARY : {', '.join(vol_parts)} | CIDRs: "
     else:
         leaked_total = _format_volume(sum(f["leaked"] for f in families))
         tight_total = _format_volume(sum(f["tightened"] for f in families))
-        summary_line = f"SUMMARY : {leaked_total} leaked | {tight_total} tightened | CIDRs: {cidr_summary}"
+        summary_prefix = f"SUMMARY : {leaked_total} leaked | {tight_total} tightened | CIDRs: "
+    summary_line = _fit_summary_line(summary_prefix, shown_cidrs, shown_truncated, limit=100)
 
     grid_elements: list[str]
     if not cidrs and report["verdict"] == "EQUIVALENT":
@@ -172,7 +261,7 @@ def render_svg(
             footer_elements.append(_svg_text(42, y_cursor, full_witness, "#f8fafc"))
             y_cursor += 26
         else:
-            footer_elements.append(_svg_text(42, y_cursor, f"WITNESS : {witness['packet']}", "#f8fafc"))
+            footer_elements.append(_svg_text(42, y_cursor, _fit_witness_packet(witness["packet"], 100), "#f8fafc"))
             y_cursor += 22
             footer_elements.append(
                 _svg_text(42, y_cursor, f"RULES   : {witness['old']} vs {witness['new']}", "#cbd5e1")
@@ -196,6 +285,10 @@ def render_svg(
         shadow_line = f"{prefix}{covers}{extra_suffix}"
         footer_elements.append(_svg_text(42, y_cursor, shadow_line, "#fbbf24"))
 
+    subtitle = f"2D Matrix: {axis_label} x Port/Proto | LEAK = DENY->ALLOW | TIGHT = ALLOW->DENY"
+    if grid_truncated:
+        subtitle += f" | View {len(rows)}/{len(unique_rows)}x{len(cols)}/{len(unique_cols)}"
+
     card_height = (y_cursor - card_y) + 22
     svg_height = card_y + card_height + 22
 
@@ -206,12 +299,7 @@ def render_svg(
         _svg_text(
             24, 34, "wallproof — Exact 4D Firewall Equivalence Map", "#f8fafc", 'font-size="18" font-weight="bold"'
         ),
-        _svg_text(
-            24,
-            56,
-            f"2D Matrix: {axis_label} x Port/Proto | LEAK = DENY->ALLOW | TIGHT = ALLOW->DENY",
-            "#94a3b8",
-        ),
+        _svg_text(24, 56, subtitle, "#94a3b8"),
         _svg_rect(668, 14, 168, 30, pill_color, 6),
         _svg_text(752, 34, report["verdict"], "#0f172a", _CENTER_BOLD),
         *grid_elements,
