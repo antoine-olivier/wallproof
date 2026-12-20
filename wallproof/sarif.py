@@ -92,7 +92,8 @@ def _normalize_uri(path_str: str) -> str:
 
 def _extract_ipt_line(rule_desc: str) -> int | None:
     """Extract an exact 1-based source line number when a rule ID is line-indexed (IPT#<line>)."""
-    token = rule_desc.split()[-1] if rule_desc else ""
+    parts = rule_desc.split() if rule_desc else []
+    token = parts[-1] if parts else ""
     match = _IPT_LINE_RE.match(token)
     if match:
         line_no = int(match.group(1))
@@ -123,8 +124,10 @@ def build_sarif(
         raise ValueError(f"SARIF {cmd} report must be a dict, got {type(report).__name__}")
 
     results: list[dict[str, Any]] = []
-    locations = _artifact_location(target_file)
-    shadow_locations = _artifact_location(shadow_file) if shadow_file is not None else locations
+    # Validate target/shadow URIs eagerly even when results is empty.
+    _normalize_uri(target_file)
+    shadow_uri = shadow_file if shadow_file is not None else target_file
+    _normalize_uri(shadow_uri)
 
     if cmd in {"diff", "demo"} and isinstance(report, dict):
         for fam in report["families"]:
@@ -142,7 +145,7 @@ def build_sarif(
                             f"{info['packet']} ({info['old']} vs {info['new']})"
                         )
                     },
-                    "locations": _artifact_location(target_file, line_no) if line_no else locations,
+                    "locations": _artifact_location(target_file, line_no),
                     "properties": {
                         "af": af,
                         "leaked_packets": str(fam["leaked"]),
@@ -164,7 +167,7 @@ def build_sarif(
                             f"{info['packet']} ({info['old']} vs {info['new']})"
                         )
                     },
-                    "locations": _artifact_location(target_file, line_no) if line_no else locations,
+                    "locations": _artifact_location(target_file, line_no),
                     "properties": {
                         "af": af,
                         "tightened_packets": str(fam["tightened"]),
@@ -190,7 +193,7 @@ def build_sarif(
                             f"by {item['violations']} packets{pkt_desc}"
                         )
                     },
-                    "locations": _artifact_location(target_file, line_no) if line_no else locations,
+                    "locations": _artifact_location(target_file, line_no),
                     "properties": {
                         "spec": item["spec"],
                         "expect": item["expect"],
@@ -200,7 +203,6 @@ def build_sarif(
                 })
 
     shadow_items = report if (cmd == "shadow" and isinstance(report, list)) else list(shadows)
-    shadow_uri = shadow_file if shadow_file is not None else target_file
     for item in shadow_items:
         kind = "contradictory" if item["contradictory"] else "redundant"
         level = "warning" if item["contradictory"] else "note"
@@ -226,7 +228,7 @@ def build_sarif(
                     f"shadowed by {item['shadowed_by']}"
                 )
             },
-            "locations": _artifact_location(shadow_uri, line_no) if line_no else shadow_locations,
+            "locations": _artifact_location(shadow_uri, line_no),
             "properties": props,
         })
 
@@ -259,5 +261,10 @@ def write_sarif(
 ) -> dict[str, Any]:
     """Serialize a deterministic OASIS SARIF 2.1.0 report to disk and return the dict."""
     doc = build_sarif(cmd, target_file, report, shadows, shadow_file=shadow_file)
-    pathlib.Path(path).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8", newline="\n")
+    payload = json.dumps(doc, indent=2) + "\n"
+    try:
+        payload.encode("utf-8")
+    except UnicodeEncodeError as err:
+        raise ValueError(f"invalid Unicode surrogate in SARIF output: {err}") from None
+    pathlib.Path(path).write_text(payload, encoding="utf-8", newline="\n")
     return doc

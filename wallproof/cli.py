@@ -131,9 +131,20 @@ def _read_policy_text(path: str) -> str:
         raise ValueError(f"invalid UTF-8 in policy file {path}: {err}") from None
 
 
+def _canonical_path_key(path: str) -> str:
+    """Canonicalize a path for collision checks, including Windows trailing dot/space stripping."""
+    real = os.path.realpath(path)
+    if os.name == "nt":
+        drive, tail = os.path.splitdrive(real)
+        parts = tail.replace("/", "\\").split("\\")
+        cleaned = [part.rstrip(". ") if part not in {"", ".", ".."} else part for part in parts]
+        real = drive + "\\".join(cleaned)
+    return os.path.normcase(real)
+
+
 def _same_file_or_path(path_a: str, path_b: str) -> bool:
     """Return True if two paths resolve to the same canonical path or same OS file (incl. hardlinks)."""
-    if os.path.normcase(os.path.realpath(path_a)) == os.path.normcase(os.path.realpath(path_b)):
+    if _canonical_path_key(path_a) == _canonical_path_key(path_b):
         return True
     try:
         return os.path.samefile(path_a, path_b)

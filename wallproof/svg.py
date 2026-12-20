@@ -15,6 +15,8 @@ _CELL_STYLES: dict[str, tuple[str, str]] = {
     "leak": ("#ef4444", "LEAK"),
     "tight": ("#22c55e", "TIGHT"),
     "both": ("#f59e0b", "MIXED"),
+    "tight_maybe": ("#ca8a04", "TIGHT?"),
+    "leak_maybe": ("#b91c1c", "LEAK?"),
     "unknown": ("#334155", "?"),
 }
 
@@ -55,6 +57,38 @@ def _clip_middle(text: str, limit: int) -> str:
     return f"{text[:head]}...{text[-tail:]}"
 
 
+def _disambiguate_labels(raw_labels: list[str], limit: int) -> list[str]:
+    """Shorten labels to `limit` chars while ensuring distinct raw strings never render identically."""
+    labels = [_clip_middle(item, limit) for item in raw_labels]
+    groups: dict[str, list[int]] = {}
+    for idx, lbl in enumerate(labels):
+        groups.setdefault(lbl, []).append(idx)
+    for idxs in groups.values():
+        if len(idxs) <= 1:
+            continue
+        group_raws = [raw_labels[i] for i in idxs]
+        min_len = min(len(s) for s in group_raws)
+        diff_pos = 0
+        while diff_pos < min_len and len({s[diff_pos] for s in group_raws}) == 1:
+            diff_pos += 1
+        for i in idxs:
+            raw = raw_labels[i]
+            suffix = raw[raw.rfind("/"):] if "/" in raw else ""
+            win_budget = limit - 3 - len(suffix)
+            if win_budget >= 6:
+                start = max(0, diff_pos - 2)
+                window = raw[start : start + win_budget]
+                prefix = "..." if start > 0 else ""
+                body = f"{prefix}{window}"
+                if len(body) + len(suffix) <= limit:
+                    labels[i] = f"{body}{suffix}"
+                else:
+                    labels[i] = f"...{window[: max(1, limit - 3 - len(suffix))]}{suffix}"
+            else:
+                labels[i] = _clip_middle(f"{raw[diff_pos:] or raw}", limit)
+    return labels
+
+
 def _svg_text(x: int, y: int, body: str, fill: str = "#e2e8f0", extra: str = "") -> str:
     safe_body = _XML_ILLEGAL_CTRL.sub("", body)[:100]
     return f'<text x="{x}" y="{y}" fill="{fill}" {extra}>{html.escape(safe_body)}</text>'
@@ -62,7 +96,14 @@ def _svg_text(x: int, y: int, body: str, fill: str = "#e2e8f0", extra: str = "")
 
 def _svg_cell(x: int, y: int, box_width: int, status: str | None) -> str:
     fill, label = _CELL_STYLES.get(status or "", ("#1e293b", "OK"))
-    text_fill = "#cbd5e1" if status == "unknown" else ("#0f172a" if status else "#64748b")
+    if status == "unknown":
+        text_fill = "#cbd5e1"
+    elif status == "leak_maybe":
+        text_fill = "#f8fafc"
+    elif status:
+        text_fill = "#0f172a"
+    else:
+        text_fill = "#64748b"
     return _svg_rect(x, y, box_width, 28, fill) + _svg_text(
         x + box_width // 2, y + 18, label, text_fill, _CENTER_BOLD
     )
@@ -178,15 +219,14 @@ def render_svg(
     cols = [col[0] for col in cols_meta]
     grid_truncated = len(unique_rows) > 8 or len(unique_cols) > 6
 
-    truncated_afs = {
-        fam["af"]
-        for fam in families
-        if fam.get("leaked_cidrs_truncated") or fam.get("tight_cidrs_truncated")
-    }
+    leak_trunc_afs = {fam["af"] for fam in families if fam.get("leaked_cidrs_truncated")}
+    tight_trunc_afs = {fam["af"] for fam in families if fam.get("tight_cidrs_truncated")}
+    truncated_afs = leak_trunc_afs | tight_trunc_afs
 
     # Evaluate each (row CIDR, column Port/Proto) cell by exact 3D interval overlap across ALL
     # collected boxes so CIDR containment (/32 in /24) and >8-CIDR box spans never render false OK.
-    # When a family's boxes were capped at 128, uncovered cells render '?' rather than false OK.
+    # When a family's boxes were capped at 128, uncovered cells render '?', and single-sided cells
+    # render 'TIGHT?' / 'LEAK?' whenever the opposite direction was truncated.
     cell_map: dict[tuple[str, str], str] = {}
     for r_af, r_lo, r_hi, r_str in rows:
         for col_label, c_proto, c_port in cols_meta:
@@ -202,10 +242,15 @@ def render_svg(
                             elif status != b_kind:
                                 status = "both"
                                 break
-            if status is not None:
+            if status is None:
+                if r_af in truncated_afs:
+                    cell_map[(r_str, col_label)] = "unknown"
+            elif status == "tight" and r_af in leak_trunc_afs:
+                cell_map[(r_str, col_label)] = "tight_maybe"
+            elif status == "leak" and r_af in tight_trunc_afs:
+                cell_map[(r_str, col_label)] = "leak_maybe"
+            else:
                 cell_map[(r_str, col_label)] = status
-            elif r_af in truncated_afs:
-                cell_map[(r_str, col_label)] = "unknown"
 
     col_width = 604 // max(1, len(cols))
     box_width = col_width - 8
@@ -262,8 +307,9 @@ def render_svg(
                     _CENTER_BOLD,
                 )
             )
-        for row_idx, cidr in enumerate(cidrs):
-            grid_elements.append(_svg_text(24, 123 + row_idx * 36, _clip_middle(cidr, 27)))
+        row_display_labels = _disambiguate_labels(cidrs, 27)
+        for row_idx, (cidr, row_lbl) in enumerate(zip(cidrs, row_display_labels)):
+            grid_elements.append(_svg_text(24, 123 + row_idx * 36, row_lbl))
             for col_idx, col in enumerate(cols):
                 grid_elements.append(
                     _svg_cell(240 + col_idx * col_width, 104 + row_idx * 36, box_width, cell_map.get((cidr, col)))
@@ -330,4 +376,9 @@ def render_svg(
         *footer_elements,
         "</g></svg>",
     ]
-    pathlib.Path(path).write_text("\n".join(svg_lines) + "\n", encoding="utf-8", newline="\n")
+    svg_payload = "\n".join(svg_lines) + "\n"
+    try:
+        svg_payload.encode("utf-8")
+    except UnicodeEncodeError as err:
+        raise ValueError(f"invalid Unicode surrogate in SVG output: {err}") from None
+    pathlib.Path(path).write_text(svg_payload, encoding="utf-8", newline="\n")
