@@ -1,6 +1,8 @@
-! Cisco IOS Extended ACL equivalent to demo_aws_sg.json (cross-vendor proof)
-ip access-list extended EDGE_EQUIV_SG
- 10 permit tcp 10.4.0.0 0.0.255.255 any4 eq https
- 20 permit tcp 2001:db8:1::/48 any6 eq https
- 30 permit tcp 10.9.0.0 0.0.0.255 any4 eq ssh
- 40 deny ip any any
+! Cisco IOS Dual-Stack ACL equivalent to demo_aws_sg.json (cross-vendor proof)
+ip access-list extended EDGE_EQUIV_SG_V4
+ 10 permit tcp 10.4.0.0 0.0.255.255 any eq https
+ 20 permit tcp 10.9.0.0 0.0.0.255 any eq ssh
+ 30 deny ip any any
+ipv6 access-list EDGE_EQUIV_SG_V6
+ 10 permit tcp 2001:db8:1::/48 any eq https
+ 20 deny ipv6 any any

@@ -34,13 +34,20 @@ PNAME: dict[int, str] = {
 
 # Cisco IOS symbolic destination port aliases.
 PORTS: dict[str, int] = {
+    "ftp": 21,
     "ssh": 22,
+    "telnet": 23,
     "smtp": 25,
     "domain": 53,
     "dns": 53,
     "http": 80,
     "www": 80,
+    "ntp": 123,
+    "snmp": 161,
+    "bgp": 179,
+    "ldap": 389,
     "https": 443,
+    "syslog": 514,
 }
 
 # Stateful or L3-option keywords outside our stateless 4-tuple model; must fail closed.
