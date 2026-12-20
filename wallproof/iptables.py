@@ -10,6 +10,7 @@ from .parsers import make_rule, net_range, parse_proto, port_span
 _L4_PORT_SPANS: frozenset[Span] = frozenset({(6, 7), (17, 18)})
 _IPT_START_TOKENS: frozenset[str] = frozenset({"-A", "-P", "-I", "-D", "-R", "-N", "-F", "-X"})
 _KNOWN_IPT_TABLES: frozenset[str] = frozenset({"filter", "nat", "mangle", "raw", "security"})
+_BUILTIN_FILTER_CHAINS: frozenset[str] = frozenset({"INPUT", "FORWARD", "OUTPUT"})
 
 
 def _check_unspaced_inline_comment(raw: str, lineno: int) -> None:
@@ -160,7 +161,7 @@ def _parse_append_rule(tokens: list[str], lineno: int) -> tuple[str, list[Rule]]
                 raise ValueError(f"line {lineno}: invalid or duplicate {tok}")
             if "," in tokens[idx + 1]:
                 raise ValueError(f"line {lineno}: comma-separated source addresses are not supported")
-            src, saf = net_range(tokens[idx + 1])
+            src, saf = net_range(tokens[idx + 1], allow_dotted_netmask=True)
             src_seen = True
             idx += 2
         elif tok in {"-d", "--destination", "--dst"}:
@@ -168,7 +169,7 @@ def _parse_append_rule(tokens: list[str], lineno: int) -> tuple[str, list[Rule]]
                 raise ValueError(f"line {lineno}: invalid or duplicate {tok}")
             if "," in tokens[idx + 1]:
                 raise ValueError(f"line {lineno}: comma-separated destination addresses are not supported")
-            dst, daf = net_range(tokens[idx + 1])
+            dst, daf = net_range(tokens[idx + 1], allow_dotted_netmask=True)
             dst_seen = True
             idx += 2
         elif tok in {"-m", "--match"}:
@@ -177,6 +178,8 @@ def _parse_append_rule(tokens: list[str], lineno: int) -> tuple[str, list[Rule]]
             mod = tokens[idx + 1].lower()
             if mod not in {"tcp", "udp", "multiport", "comment"}:
                 raise ValueError(f"line {lineno}: unsupported stateful/extended iptables module '{mod}'")
+            if mod in active_modules:
+                raise ValueError(f"line {lineno}: duplicate iptables module '-m {mod}'")
             active_modules.add(mod)
             idx += 2
         elif tok == "--comment":
@@ -326,6 +329,10 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
                         f"line {lineno}: unsupported DROP policy in non-filter table '*{current_table}'"
                     )
                 continue
+            if chain_name not in _BUILTIN_FILTER_CHAINS and pol != "-":
+                raise ValueError(
+                    f"line {lineno}: custom chain ':{chain_name}' cannot have built-in policy '{pol}'"
+                )
             if chain_name == target_chain:
                 if pol == "-":
                     raise ValueError(f"line {lineno}: target chain '{target_chain}' has no built-in policy")
@@ -345,6 +352,10 @@ def parse_iptables_save(text: str, egress: bool = False, chain: str | None = Non
 
         if head == "-A":
             rule_chain, parsed_rules = _parse_append_rule(tokens, lineno)
+            if rule_chain not in seen_policies_by_table.get("filter", set()):
+                raise ValueError(
+                    f"line {lineno}: iptables -A references undeclared chain '{rule_chain}' in '*filter'"
+                )
             for rule in parsed_rules:
                 if rule[2] != 0:
                     all_filter_families.add(rule[2])

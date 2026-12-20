@@ -25,6 +25,7 @@ from .models import (
     require_strict_bool,
     tick,
     validate_af,
+    validate_family_rules,
     validate_max_states,
 )
 
@@ -58,48 +59,125 @@ def prune(mask: int, wild: int) -> int:
     return mask & ((first_wild_bit << 1) - 1)
 
 
-def sweep_events(lo: int, hi: int, intervals: list[Span], mask: int) -> tuple[int, dict[int, int]]:
-    """Run a 1D sweep-line over [lo, hi) for all rules active in `mask`.
+def _bits_to_mask(indices: list[int], total_len: int) -> int:
+    """Build an arbitrary-precision Python bitmask from distinct indices in O(N) time."""
+    if not indices:
+        return 0
+    if total_len <= 64:
+        mask = 0
+        for idx in indices:
+            mask |= 1 << idx
+        return mask
+    buf = bytearray((total_len + 7) >> 3)
+    for idx in indices:
+        buf[idx >> 3] |= 1 << (idx & 7)
+    return int.from_bytes(buf, "little")
+
+
+def _iter_set_bits(mask: int) -> Iterator[int]:
+    """Yield set bit indices of `mask` in ascending order without O(N^2) bigint slicing."""
+    if mask <= 0:
+        return
+    if mask.bit_length() <= 64:
+        while mask:
+            bit = mask & -mask
+            yield bit.bit_length() - 1
+            mask &= mask - 1
+        return
+    raw = mask.to_bytes((mask.bit_length() + 7) >> 3, "little")
+    for byte_idx, byte_val in enumerate(raw):
+        if byte_val:
+            base = byte_idx << 3
+            cur = byte_val
+            while cur:
+                lsb = cur & -cur
+                yield base + lsb.bit_length() - 1
+                cur &= cur - 1
+
+
+def sweep_events(
+    lo: int,
+    hi: int,
+    intervals: list[Span],
+    mask: int,
+    work_budget: list[int] | None = None,
+) -> tuple[int, dict[int, int]]:
+    """Run a 1D sweep-line over [lo, hi) for all rules active in `mask` in O(N) time.
 
     Returns `(active_at_lo, toggle_events)` where `toggle_events[x]` XOR-flips the bitmask
     at every interior rule endpoint `lo < x < hi`.
     """
-    active = 0
-    events: dict[int, int] = {}
-    remaining = mask
-    while remaining:
-        bit = remaining & -remaining
-        remaining &= remaining - 1
-        start, end = intervals[bit.bit_length() - 1]
+    if not mask:
+        return 0, {}
+    if work_budget is not None:
+        work_budget[0] -= mask.bit_count()
+        if work_budget[0] < 0:
+            raise BudgetExceeded()
+    n_rules = len(intervals)
+    if n_rules < 65:
+        active = 0
+        events: dict[int, int] = {}
+        remaining = mask
+        while remaining:
+            bit = remaining & -remaining
+            remaining &= remaining - 1
+            start, end = intervals[bit.bit_length() - 1]
+            if start < hi and end > lo:
+                if start <= lo:
+                    active ^= bit
+                if start > lo:
+                    events[start] = events.get(start, 0) ^ bit
+                if end < hi:
+                    events[end] = events.get(end, 0) ^ bit
+        return active, events
+
+    active_idx: list[int] = []
+    ev_idx: dict[int, list[int]] = {}
+    for idx in _iter_set_bits(mask):
+        start, end = intervals[idx]
         if start < hi and end > lo:
             if start <= lo:
-                active ^= bit
+                active_idx.append(idx)
             if start > lo:
-                events[start] = events.get(start, 0) ^ bit
+                ev_idx.setdefault(start, []).append(idx)
             if end < hi:
-                events[end] = events.get(end, 0) ^ bit
-    return active, events
+                ev_idx.setdefault(end, []).append(idx)
+    return _bits_to_mask(active_idx, n_rules), {
+        coord: _bits_to_mask(idxs, n_rules) for coord, idxs in ev_idx.items()
+    }
 
 
-def prep_policy(rules: list[FamilyRule], box: FullBox4D) -> tuple[list[list[Span]], int, list[int]]:
-    """Precompute per-axis intervals, the allow bitmask, and suffix-wildcard masks wild[0..4].
+def prep_policy(
+    rules: list[FamilyRule],
+    box: FullBox4D,
+    work_budget: list[int] | None = None,
+) -> tuple[list[list[Span]], int, list[int]]:
+    """Precompute per-axis intervals, the allow bitmask, and suffix-wildcard masks in O(N) time.
 
     Bit i is set in `wild[dim]` iff rule i completely covers `box[k]` for every axis k >= dim.
     At dim == 4 (past the last axis), every rule vacuously covers the empty suffix.
     """
+    n_rules = len(rules)
+    if work_budget is not None:
+        if n_rules:
+            work_budget[0] -= n_rules
+            if work_budget[0] < 0:
+                raise BudgetExceeded()
     intervals = [[rule[2][dim] for rule in rules] for dim in range(4)]
-    all_rules_mask = (1 << len(rules)) - 1
+    all_rules_mask = (1 << n_rules) - 1
     wild = [all_rules_mask] * 5
+    live_indices = list(range(n_rules))
     for dim in range(3, -1, -1):
         box_lo, box_hi = box[dim]
-        mask_d = 0
-        for idx, rule in enumerate(rules):
-            bit = 1 << idx
-            rule_lo, rule_hi = rule[2][dim]
-            if (wild[dim + 1] & bit) and rule_lo <= box_lo and rule_hi >= box_hi:
-                mask_d |= bit
-        wild[dim] = mask_d
-    allow_mask = sum(1 << idx for idx, rule in enumerate(rules) if rule[1])
+        dim_iv = intervals[dim]
+        next_indices: list[int] = []
+        for idx in live_indices:
+            rule_lo, rule_hi = dim_iv[idx]
+            if rule_lo <= box_lo and rule_hi >= box_hi:
+                next_indices.append(idx)
+        wild[dim] = _bits_to_mask(next_indices, n_rules)
+        live_indices = next_indices
+    allow_mask = _bits_to_mask([idx for idx, rule in enumerate(rules) if rule[1]], n_rules)
     return intervals, allow_mask, wild
 
 
@@ -115,30 +193,37 @@ def diff_family(
 
     Only internal FDD nodes enter `@lru_cache(maxsize=None)`, so the cache holds strictly at
     most `max_states` entries: leaf evaluations never evict internal states or cause spurious
-    BudgetExceeded errors during box collection.
+    BudgetExceeded errors during box collection. Both box collection and per-rule sweep work
+    are strictly bounded against `max_states` to prevent algorithmic DoS.
     """
     state_limit = validate_max_states(max_states)
     af_val = validate_af(af)
     require_strict_bool(def_a, "def_a")
     require_strict_bool(def_b, "def_b")
+    validate_family_rules(rules_a, af_val)
+    validate_family_rules(rules_b, af_val)
     hi = 1 << (32 if af_val == 4 else 128)
     bounds = (256, 65536, hi, hi)
     unit_vol = [256 * 65536 * hi * hi, 65536 * hi * hi, hi * hi, hi, 1]
     full_box: FullBox4D = ((0, 256), (0, 65536), (0, hi), (0, hi))
 
     budget = [state_limit]
+    work_budget = [state_limit * 256]
+    collect_budget = [state_limit]
     leak_boxes: list[FullBox4D] = []
     tight_boxes: list[FullBox4D] = []
+    leak_truncated = False
+    tight_truncated = False
 
-    iv_a, act_a, wild_a = prep_policy(rules_a, full_box)
-    iv_b, act_b, wild_b = prep_policy(rules_b, full_box)
+    iv_a, act_a, wild_a = prep_policy(rules_a, full_box, work_budget)
+    iv_b, act_b, wild_b = prep_policy(rules_b, full_box, work_budget)
 
     def is_leaf(dim: int, mask_a: int, mask_b: int) -> bool:
         return mask_a == (mask_a & wild_a[dim]) and mask_b == (mask_b & wild_b[dim])
 
     def sweep_dim(dim: int, mask_a: int, mask_b: int) -> Iterator[tuple[int, int, int, int]]:
-        cur_a, ev_a = sweep_events(0, bounds[dim], iv_a[dim], mask_a)
-        cur_b, ev_b = sweep_events(0, bounds[dim], iv_b[dim], mask_b)
+        cur_a, ev_a = sweep_events(0, bounds[dim], iv_a[dim], mask_a, work_budget)
+        cur_b, ev_b = sweep_events(0, bounds[dim], iv_b[dim], mask_b, work_budget)
         pos = 0
         for nxt in sorted(ev_a.keys() | ev_b.keys()) + [bounds[dim]]:
             yield pos, nxt, prune(cur_a, wild_a[dim + 1]), prune(cur_b, wild_b[dim + 1])
@@ -194,7 +279,12 @@ def diff_family(
 
     def collect(dim: int, mask_a: int, mask_b: int, prefix: tuple[Span, ...]) -> None:
         """Collect representative divergent 4D boxes with independent 128-box leak/tight caps."""
+        nonlocal leak_truncated, tight_truncated
         leaked_v, tight_v, _, _ = solve(dim, mask_a, mask_b)
+        if leaked_v > 0 and len(leak_boxes) >= MAX_COLLECT_BOXES:
+            leak_truncated = True
+        if tight_v > 0 and len(tight_boxes) >= MAX_COLLECT_BOXES:
+            tight_truncated = True
         need_leak = leaked_v > 0 and len(leak_boxes) < MAX_COLLECT_BOXES
         need_tight = tight_v > 0 and len(tight_boxes) < MAX_COLLECT_BOXES
         if not (need_leak or need_tight):
@@ -207,8 +297,15 @@ def diff_family(
             elif not is_leak and len(tight_boxes) < MAX_COLLECT_BOXES:
                 tight_boxes.append(full)  # type: ignore[arg-type]
             return
+        tick(collect_budget)
         for pos, nxt, next_a, next_b in sweep_dim(dim, mask_a, mask_b):
             collect(dim + 1, next_a, next_b, prefix + ((pos, nxt),))
+            if (len(leak_boxes) >= MAX_COLLECT_BOXES or leaked_v == 0) and (
+                len(tight_boxes) >= MAX_COLLECT_BOXES or tight_v == 0
+            ):
+                if (leaked_v > 0 and not leak_truncated) or (tight_v > 0 and not tight_truncated):
+                    continue
+                break
 
     root_a = prune((1 << len(rules_a)) - 1, wild_a[0])
     root_b = prune((1 << len(rules_b)) - 1, wild_b[0])
@@ -222,6 +319,8 @@ def diff_family(
         "leak_witness": w_leak,
         "tight_witness": w_tight,
         "boxes": [("leak", b) for b in leak_boxes] + [("tight", b) for b in tight_boxes],
+        "leak_truncated": leak_truncated,
+        "tight_truncated": tight_truncated,
         "states": state_limit - budget[0],
     }
 
@@ -229,12 +328,14 @@ def diff_family(
 def shadow_family(rules: list[FamilyRule], af: int, max_states: int = 100000) -> list[dict[str, Any]]:
     """Detect single and cooperatively shadowed dead rules within one IP family.
 
-    Uses an O(N log N) minimum-overlap-axis sweep-line over unique 4D boxes (strictly bounded
-    by `max_states`) to avoid quadratic scans on disjoint or duplicate rules, then restricts
-    the 4D FDD to each rule's exact box to compute its exact covering subset.
+    Uses an O(N log N + K) minimum-overlap-axis sweep-line over unique 4D boxes (where K is
+    the 1D projection overlap count on the most selective axis, strictly bounded by
+    `max_states`) to avoid quadratic scans on disjoint or duplicate rules, then restricts the
+    4D FDD to each rule's exact box to compute its exact covering subset.
     """
     state_limit = validate_max_states(max_states)
     af_val = validate_af(af)
+    validate_family_rules(rules, af_val)
     if not rules:
         return []
     if len(rules) > state_limit:

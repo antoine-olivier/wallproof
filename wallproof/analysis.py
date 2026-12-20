@@ -9,6 +9,7 @@ from .fdd import diff_family, family_rules, shadow_family
 from .models import (
     IP,
     PNAME,
+    BudgetExceeded,
     FamilyRule,
     FullBox4D,
     Rule,
@@ -40,7 +41,8 @@ def fmt_witness(
 
     proto, port, src_int, dst_int, idx_a, idx_b = witness
     src_str = str(IP[af_val](src_int))
-    dst_str = f"[{IP[6](dst_int)}]" if af_val == 6 else str(IP[4](dst_int))
+    has_l4_port = proto in {6, 17}
+    dst_str = f"[{IP[6](dst_int)}]" if (af_val == 6 and has_l4_port) else str(IP[af_val](dst_int))
     proto_str = PNAME.get(proto, str(proto))
 
     def format_decision(rules: list[FamilyRule], idx: int, default_allow: bool) -> str:
@@ -52,7 +54,7 @@ def fmt_witness(
 
     packet_str = (
         f"{src_str} -> {dst_str}:{port}/{proto_str}"
-        if proto in {6, 17}
+        if has_l4_port
         else f"{src_str} -> {dst_str}/{proto_str}"
     )
     return {
@@ -112,6 +114,8 @@ def run_diff(
             "tight_info": fmt_witness(res["tight_witness"], af, fa, fb, def_a, def_b),
             "leaked_cidrs": _collapse_box_cidrs(res["boxes"], af, "leak", axis=cidr_axis),
             "tight_cidrs": _collapse_box_cidrs(res["boxes"], af, "tight", axis=cidr_axis),
+            "leaked_cidrs_truncated": res["leak_truncated"],
+            "tight_cidrs_truncated": res["tight_truncated"],
         })
 
     is_equiv = all(fam["leaked"] == 0 and fam["tightened"] == 0 for fam in families)
@@ -140,6 +144,9 @@ def run_shadow(rules: list[Rule], max_states: int = 100000) -> list[dict[str, An
 
     dead: list[dict[str, Any]] = []
     for idx, (rid, _allow, rule_af, _box) in enumerate(rules):
+        if rid.startswith("IPT:") and rid.endswith(":POLICY"):
+            # Built-in netfilter chain policies are mandatory fallbacks, never deletable dead rules.
+            continue
         key = f"{idx}\0{rid}"
         required_afs = [rule_af] if rule_af else families
         if not all(key in shadowed_by_af[af] for af in required_afs):
@@ -177,6 +184,7 @@ def run_verify(
     if not specs:
         raise ValueError("verify requires at least one invariant specification")
     results: list[dict[str, Any]] = []
+    remaining_states = state_limit
 
     for rid, want, af_q, box in specs:
         required_afs = [af_q] if af_q else [4, 6]
@@ -184,9 +192,12 @@ def run_verify(
         violations = 0
         witness: dict[str, str] | None = None
         for af in required_afs:
+            if remaining_states <= 0:
+                raise BudgetExceeded()
             fa = family_rules([spec_rule] + rules, af)
             fb = family_rules(rules, af)
-            res = diff_family(fa, fb, def_allow, def_allow, af, state_limit)
+            res = diff_family(fa, fb, def_allow, def_allow, af, remaining_states)
+            remaining_states -= res["states"]
             violations += res["tightened"] if want else res["leaked"]
             if witness is None:
                 raw_w = res["tight_witness"] if want else res["leak_witness"]

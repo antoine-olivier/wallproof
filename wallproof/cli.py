@@ -10,7 +10,7 @@ from typing import Any
 
 from .analysis import run_diff, run_shadow, run_verify
 from .iptables import looks_like_iptables
-from .models import MAX_INPUT_BYTES, BudgetExceeded
+from .models import MAX_INPUT_BYTES, VERSION, BudgetExceeded
 from .parsers import parse_policy
 from .sarif import write_sarif
 from .svg import render_svg
@@ -38,6 +38,7 @@ def _build_parser() -> argparse.ArgumentParser:
         epilog=_CLI_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     parser.add_argument("cmd", choices=["diff", "shadow", "verify", "demo"])
     parser.add_argument("files", nargs="*")
     parser.add_argument("--svg", help="Write a 2D SVG Leak Map (supported on demo and diff).")
@@ -46,7 +47,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--default",
         choices=["deny", "allow"],
         default=None,
-        help="Default fallback policy when no rule matches (default: deny; not valid on shadow).",
+        help="Default fallback policy when no rule matches (default: deny; not valid on shadow or demo).",
     )
     parser.add_argument(
         "--default-old",
@@ -61,17 +62,35 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Override default fallback policy for the new (second) file on diff.",
     )
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
-    parser.add_argument("--egress", action="store_true", help="Parse AWS egress or iptables OUTPUT rules.")
+    parser.add_argument(
+        "--egress",
+        action="store_true",
+        help="Parse AWS egress or iptables OUTPUT rules and project Dest CIDR summaries (not valid on demo).",
+    )
     parser.add_argument(
         "--chain",
-        help="Select Linux iptables-save filter chain (default INPUT, or OUTPUT with --egress).",
+        help="Select Linux iptables-save filter chain (default INPUT, or OUTPUT with --egress; not valid on demo).",
     )
-    parser.add_argument("--max-states", type=int, default=100000, help="Positive FDD state budget.")
+    parser.add_argument(
+        "--max-states",
+        type=int,
+        default=100000,
+        help="Positive FDD state budget (default: 100000).",
+    )
     return parser
 
 
 def _format_shadow_lines(shadows: list[dict[str, Any]]) -> list[str]:
     return [f"  DEAD {item['rule']} ({item['action']}) <- {item['shadowed_by']}" for item in shadows]
+
+
+def _format_cidr_summary(cidrs: list[str], truncated: bool) -> str:
+    text = ", ".join(cidrs[:6])
+    if len(cidrs) > 6:
+        text += f" (+{len(cidrs) - 6} more)"
+    if truncated:
+        text += " (truncated)"
+    return text
 
 
 def _format_diff_family(fam: dict[str, Any], egress: bool = False) -> str:
@@ -82,7 +101,12 @@ def _format_diff_family(fam: dict[str, Any], egress: bool = False) -> str:
             line += f"\n    {label}: {info['packet']} ({info['old']} vs {info['new']})"
     if fam["leaked_cidrs"]:
         cidr_label = "Dest CIDRs" if egress else "CIDRs"
-        line += f"\n    {cidr_label}: {', '.join(fam['leaked_cidrs'][:6])}"
+        summary = _format_cidr_summary(fam["leaked_cidrs"], bool(fam.get("leaked_cidrs_truncated")))
+        line += f"\n    {cidr_label}: {summary}"
+    elif fam["tight_cidrs"]:
+        cidr_label = "Tight Dest CIDRs" if egress else "Tight CIDRs"
+        summary = _format_cidr_summary(fam["tight_cidrs"], bool(fam.get("tight_cidrs_truncated")))
+        line += f"\n    {cidr_label}: {summary}"
     return line
 
 

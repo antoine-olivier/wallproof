@@ -12,6 +12,8 @@ FullBox4D = tuple[Span, Span, Span, Span]
 Rule = tuple[str, bool, int, Box4D]
 FamilyRule = tuple[str, bool, FullBox4D]
 
+VERSION = "2.0.0"
+
 # Canonical protocol spans [lo, hi). Wildcards span the full 8-bit protocol space [0, 256).
 PROTOS: dict[str, Span] = {
     "any": (0, 256),
@@ -20,11 +22,15 @@ PROTOS: dict[str, Span] = {
     "all": (0, 256),
     "-1": (0, 256),
     "icmp": (1, 2),
+    "igmp": (2, 3),
     "tcp": (6, 7),
     "udp": (17, 18),
     "gre": (47, 48),
     "esp": (50, 51),
+    "ah": (51, 52),
     "icmpv6": (58, 59),
+    "ospf": (89, 90),
+    "sctp": (132, 133),
 }
 
 # Reverse map from single protocol number to human-readable canonical name.
@@ -34,20 +40,32 @@ PNAME: dict[int, str] = {
 
 # Cisco IOS symbolic destination port aliases.
 PORTS: dict[str, int] = {
+    "ftp-data": 20,
     "ftp": 21,
     "ssh": 22,
     "telnet": 23,
     "smtp": 25,
+    "tacacs": 49,
     "domain": 53,
     "dns": 53,
+    "bootps": 67,
+    "bootpc": 68,
+    "tftp": 69,
     "http": 80,
     "www": 80,
+    "pop3": 110,
     "ntp": 123,
+    "imap": 143,
+    "imap4": 143,
     "snmp": 161,
+    "snmptrap": 162,
     "bgp": 179,
     "ldap": 389,
     "https": 443,
+    "isakmp": 500,
     "syslog": 514,
+    "ldaps": 636,
+    "non500-isakmp": 4500,
 }
 
 # Stateful or L3-option keywords outside our stateless 4-tuple model; must fail closed.
@@ -117,3 +135,23 @@ def tick(budget: list[int]) -> None:
     budget[0] -= 1
     if budget[0] < 0:
         raise BudgetExceeded()
+
+
+def validate_family_rules(rules: list[FamilyRule], af: int) -> None:
+    """Validate raw half-open 4D spans on direct API calls (lo < hi within domain bounds)."""
+    af_val = validate_af(af)
+    hi_ip = 1 << (32 if af_val == 4 else 128)
+    limits = (256, 65536, hi_ip, hi_ip)
+    for rid, allow, box in rules:
+        if type(allow) is not bool:
+            raise ValueError(f"expected boolean for rule {rid} allow, got {type(allow).__name__}: {allow!r}")
+        if len(box) != 4:
+            raise ValueError(f"rule {rid}: expected 4D box, got {len(box)}")
+        for dim, span in enumerate(box):
+            if type(span) is not tuple or len(span) != 2:
+                raise ValueError(f"rule {rid}: invalid span on dim {dim}: {span!r}")
+            lo, hi = span
+            if type(lo) is not int or type(hi) is not int:
+                raise ValueError(f"rule {rid}: span bounds must be strict int on dim {dim}")
+            if not 0 <= lo < hi <= limits[dim]:
+                raise ValueError(f"rule {rid}: invalid half-open span ({lo}, {hi}) on dim {dim}")

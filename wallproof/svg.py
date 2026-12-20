@@ -43,6 +43,17 @@ def _svg_rect(x: int, y: int, width: int, height: int, fill: str, rx: int = 5) -
 _XML_ILLEGAL_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
+def _clip_middle(text: str, limit: int) -> str:
+    """Shorten long IPv6 CIDRs/labels via middle ellipsis so prefix and host suffix stay distinct."""
+    if len(text) <= limit:
+        return text
+    if limit <= 5:
+        return text[:limit]
+    head = (limit - 3) // 2
+    tail = limit - 3 - head
+    return f"{text[:head]}...{text[-tail:]}"
+
+
 def _svg_text(x: int, y: int, body: str, fill: str = "#e2e8f0", extra: str = "") -> str:
     safe_body = _XML_ILLEGAL_CTRL.sub("", body)[:100]
     return f'<text x="{x}" y="{y}" fill="{fill}" {extra}>{html.escape(safe_body)}</text>'
@@ -74,7 +85,7 @@ def render_svg(
         for kind, box in fam["boxes"]:
             col_label = f"{_format_span(*box[1], 65536)}/{_format_span(*box[0], 256, PNAME)}"
             target = leak_points if kind == "leak" else tight_points
-            for cidr in ip_cidrs(fam["af"], box[cidr_axis])[:2]:
+            for cidr in ip_cidrs(fam["af"], box[cidr_axis])[:8]:
                 target.append((kind, str(cidr), col_label))
     points = leak_points + tight_points
 
@@ -99,24 +110,55 @@ def render_svg(
     all_cidrs = [c for f in families for c in f["leaked_cidrs"]] or [
         c for f in families for c in f["tight_cidrs"]
     ]
-    cidr_summary = ", ".join(all_cidrs[:4]) or "none"
-    leaked_total = _format_volume(sum(f["leaked"] for f in families))
-    tight_total = _format_volume(sum(f["tightened"] for f in families))
+    any_truncated = any(
+        f.get("leaked_cidrs_truncated") or f.get("tight_cidrs_truncated") for f in families
+    )
+    if all_cidrs:
+        cidr_summary = ", ".join(all_cidrs[:4])
+        if len(all_cidrs) > 4:
+            cidr_summary += f" (+{len(all_cidrs) - 4} more)"
+        if any_truncated:
+            cidr_summary += " (truncated)"
+    else:
+        cidr_summary = "none"
+
+    div_fams = [f for f in families if f["leaked"] or f["tightened"]]
+    if len(div_fams) > 1:
+        vol_parts = [
+            f"v{f['af']}: {_format_volume(f['leaked'])}L/{_format_volume(f['tightened'])}T"
+            for f in div_fams
+        ]
+        summary_line = f"SUMMARY : {', '.join(vol_parts)} | CIDRs: {cidr_summary}"
+    else:
+        leaked_total = _format_volume(sum(f["leaked"] for f in families))
+        tight_total = _format_volume(sum(f["tightened"] for f in families))
+        summary_line = f"SUMMARY : {leaked_total} leaked | {tight_total} tightened | CIDRs: {cidr_summary}"
 
     grid_elements: list[str]
-    if not cidrs:
+    if not cidrs and report["verdict"] == "EQUIVALENT":
         grid_elements = [
             _svg_rect(24, 78, 812, 40, "#14532d", 6),
             _svg_text(430, 103, "PROVEN EQUIVALENT — 0 divergences", "#bbf7d0", _CENTER_BOLD),
+        ]
+    elif not cidrs:
+        grid_elements = [
+            _svg_rect(24, 78, 812, 40, "#7f1d1d", 6),
+            _svg_text(430, 103, "DIVERGENCE DETECTED — no CIDR boxes collected", "#fecaca", _CENTER_BOLD),
         ]
     else:
         grid_elements = [_svg_text(24, 92, axis_label, "#94a3b8", 'font-weight="bold"')]
         for col_idx, col in enumerate(cols):
             grid_elements.append(
-                _svg_text(240 + col_idx * col_width + box_width // 2, 92, col[:13], "#94a3b8", _CENTER_BOLD)
+                _svg_text(
+                    240 + col_idx * col_width + box_width // 2,
+                    92,
+                    _clip_middle(col, 13),
+                    "#94a3b8",
+                    _CENTER_BOLD,
+                )
             )
         for row_idx, cidr in enumerate(cidrs):
-            grid_elements.append(_svg_text(24, 123 + row_idx * 36, cidr[:27]))
+            grid_elements.append(_svg_text(24, 123 + row_idx * 36, _clip_middle(cidr, 27)))
             for col_idx, col in enumerate(cols):
                 grid_elements.append(
                     _svg_cell(240 + col_idx * col_width, 104 + row_idx * 36, box_width, cell_map.get((cidr, col)))
@@ -140,14 +182,18 @@ def render_svg(
         footer_elements.append(_svg_text(42, y_cursor, "WITNESS : None", "#f8fafc"))
         y_cursor += 26
 
-    summary_line = f"SUMMARY : {leaked_total} leaked | {tight_total} tightened | CIDRs: {cidr_summary}"
     footer_elements.append(_svg_text(42, y_cursor, summary_line, "#94a3b8"))
 
     if shadows:
         y_cursor += 26
         first = shadows[0]
         extra_suffix = f" (+{len(shadows) - 1})" if len(shadows) > 1 else ""
-        shadow_line = f"SHADOWED: {first['rule']} <- {', '.join(first['shadowed_by'])}{extra_suffix}"
+        prefix = f"SHADOWED: {first['rule']} <- "
+        max_covers = max(8, 100 - len(prefix) - len(extra_suffix))
+        covers = ", ".join(first["shadowed_by"])
+        if len(covers) > max_covers:
+            covers = covers[: max_covers - 3] + "..."
+        shadow_line = f"{prefix}{covers}{extra_suffix}"
         footer_elements.append(_svg_text(42, y_cursor, shadow_line, "#fbbf24"))
 
     card_height = (y_cursor - card_y) + 22

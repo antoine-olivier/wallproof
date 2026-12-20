@@ -24,25 +24,43 @@ _L4_PORT_SPANS: frozenset[Span] = frozenset({(6, 7), (17, 18)})
 _ICMP_FAMILY: dict[Span, int] = {(1, 2): 4, (58, 59): 6}
 
 
-def net_range(cidr: Any, require_prefix: bool = False) -> tuple[Span, int]:
+def net_range(
+    cidr: Any,
+    require_prefix: bool = False,
+    allow_dotted_netmask: bool = False,
+    strict_host_bits: bool = False,
+) -> tuple[Span, int]:
     """Parse an explicit string CIDR or IP address into a half-open integer span and IP version.
 
-    Rejects non-string inputs and IPv6 scope IDs. When `require_prefix=True` (AWS JSON), also
-    requires an explicit numeric `/prefix` length and rejects dotted netmask/hostmask forms.
+    Rejects non-string inputs, IPv6 scope IDs, leading-zero prefix lengths (e.g. '/08'), and
+    all inverted hostmasks after '/' (e.g. '10.0.0.1/0.0.0.255'). When `allow_dotted_netmask`
+    is True (iptables-save), accepts strictly contiguous big-endian IPv4 netmasks only.
     """
     if not isinstance(cidr, str) or not cidr.strip():
         raise ValueError(f"expected non-empty CIDR string, got {cidr!r}")
     if "%" in cidr:
         raise ValueError(f"IPv6 scope IDs are not supported in stateless rules: {cidr!r}")
-    if require_prefix:
-        if "/" not in cidr:
-            raise ValueError(f"AWS CIDR must include an explicit /prefix length: {cidr!r}")
-        _addr_part, prefix_part = cidr.split("/", 1)
-        if not (prefix_part.isascii() and prefix_part.isdigit()):
-            raise ValueError(f"AWS CIDR prefix must be a numeric bit length, got {cidr!r}")
-        if len(prefix_part) > 1 and prefix_part.startswith("0"):
-            raise ValueError(f"AWS CIDR prefix must not contain leading zeros: {cidr!r}")
-    net = ipaddress.ip_network(cidr, strict=False)
+    if "/" in cidr:
+        addr_part, mask_part = cidr.split("/", 1)
+        if mask_part.isascii() and mask_part.isdigit():
+            if len(mask_part) > 1 and mask_part.startswith("0"):
+                raise ValueError(f"CIDR prefix must not contain leading zeros: {cidr!r}")
+        elif allow_dotted_netmask and mask_part.count(".") == 3:
+            addr_v4 = ipaddress.IPv4Address(addr_part)
+            mask_v4 = ipaddress.IPv4Address(mask_part)
+            mask_int = int(mask_v4)
+            inv = (~mask_int) & 0xFFFFFFFF
+            if inv & (inv + 1):
+                raise ValueError(f"non-contiguous or inverted IPv4 mask not allowed after '/': {cidr!r}")
+            if strict_host_bits and (int(addr_v4) & inv) != 0:
+                raise ValueError(f"CIDR has non-zero host bits set: {cidr!r}")
+            base = int(addr_v4) & mask_int
+            return (base, base + inv + 1), 4
+        else:
+            raise ValueError(f"CIDR prefix must be a numeric bit length, got {cidr!r}")
+    elif require_prefix:
+        raise ValueError(f"AWS CIDR must include an explicit /prefix length: {cidr!r}")
+    net = ipaddress.ip_network(cidr, strict=strict_host_bits)
     return (int(net.network_address), int(net.broadcast_address) + 1), net.version
 
 
@@ -56,7 +74,7 @@ def port_span(lo: int, hi: int) -> Span:
 
 
 def parse_proto(token: Any, allow_minus_one: bool = False, aws_mode: bool = False) -> Span:
-    """Parse a protocol name or numeric ID (0..255) into a half-open span."""
+    """Parse a protocol name or canonical numeric ID (0..255, no leading zeros) into a span."""
     if isinstance(token, bool) or not isinstance(token, (str, int)):
         raise ValueError(f"invalid protocol: {token!r}")
     key = str(token).lower()
@@ -67,6 +85,8 @@ def parse_proto(token: Any, allow_minus_one: bool = False, aws_mode: bool = Fals
     if key in PROTOS:
         return PROTOS[key]
     if key.isascii() and key.isdigit():
+        if len(key) > 1 and key.startswith("0"):
+            raise ValueError(f"numeric protocol must not contain leading zeros: {token!r}")
         num = int(key)
         if 0 <= num < 256:
             return (num, num + 1)
@@ -217,7 +237,7 @@ def _extract_single_cidr(obj: dict[str, Any], v4_key: str, v6_key: str) -> tuple
         raise ValueError(f"ambiguous dual CIDR entry with both {v4_key} and {v6_key}")
     if not has_v4 and not has_v6:
         raise ValueError(f"missing {v4_key} or {v6_key} in AWS entry")
-    span, family = net_range(v4 if has_v4 else v6, require_prefix=True)
+    span, family = net_range(v4 if has_v4 else v6, require_prefix=True, strict_host_bits=True)
     expected_family = 4 if has_v4 else 6
     if family != expected_family:
         field = v4_key if has_v4 else v6_key
@@ -259,7 +279,10 @@ def _parse_aws_nacl(entries: list[Any], egress: bool) -> list[Rule]:
         if not isinstance(action, str) or action.lower() not in {"allow", "deny"}:
             raise ValueError(f"invalid AWS NACL RuleAction: {action!r}")
 
+        proto = parse_proto(entry["Protocol"], aws_mode=True)
         if "IcmpTypeCode" in entry and entry["IcmpTypeCode"] is not None:
+            if proto not in _ICMP_FAMILY:
+                raise ValueError(f"AWS NACL IcmpTypeCode is only valid for ICMP/ICMPv6 (rule #{rule_num})")
             ic = entry["IcmpTypeCode"]
             if not isinstance(ic, dict):
                 raise ValueError("AWS NACL IcmpTypeCode must be an object")
@@ -268,7 +291,6 @@ def _parse_aws_nacl(entries: list[Any], egress: bool) -> list[Rule]:
             if ic_type != -1 or ic_code != -1:
                 raise ValueError(f"unsupported specific ICMP type/code: {ic_type}/{ic_code}")
 
-        proto = parse_proto(entry["Protocol"], aws_mode=True)
         has_port_range = "PortRange" in entry and entry["PortRange"] is not None
         if has_port_range:
             if proto not in _L4_PORT_SPANS:
@@ -284,9 +306,9 @@ def _parse_aws_nacl(entries: list[Any], egress: bool) -> list[Rule]:
             port = (0, 65536)
 
         cidr = _extract_single_cidr(entry, "CidrBlock", "Ipv6CidrBlock")
-        uniq_key = (entry_egress, rule_num, cidr[1])
+        uniq_key = (entry_egress, rule_num, cidr[1] if rule_num == 32767 else 0)
         if uniq_key in seen_keys:
-            raise ValueError(f"duplicate AWS NACL RuleNumber {rule_num} for IPv{cidr[1]}")
+            raise ValueError(f"duplicate AWS NACL RuleNumber {rule_num}")
         seen_keys.add(uniq_key)
 
         rule = make_rule(
@@ -325,15 +347,21 @@ def _parse_aws_sg_ports(perm: dict[str, Any], proto: Span, perm_idx: int) -> Spa
     return port_span(lo_int, hi_int)
 
 
-def _parse_aws_sg(perms: list[Any], egress: bool) -> list[Rule]:
+def _parse_aws_sg(perms: list[Any], egress: bool, allow_dynamic_refs: bool = False) -> list[Rule]:
     """Parse AWS Security Group IpPermissions / IpPermissionsEgress; fail closed on dynamic refs."""
     rules: list[Rule] = []
     for perm_idx, perm in enumerate(perms, 1):
         if not isinstance(perm, dict):
             raise ValueError("AWS SG permission must be a JSON object")
+        has_dyn_ref = False
         for dyn_key in ("UserIdGroupPairs", "PrefixListIds"):
-            if dyn_key in perm and perm[dyn_key] not in (None, []):
-                raise ValueError(f"unsupported dynamic AWS SG reference ({dyn_key})")
+            if dyn_key in perm and perm[dyn_key] is not None:
+                if not isinstance(perm[dyn_key], list):
+                    raise ValueError(f"AWS SG {dyn_key} must be a list")
+                if perm[dyn_key]:
+                    has_dyn_ref = True
+                    if not allow_dynamic_refs:
+                        raise ValueError(f"unsupported dynamic AWS SG reference ({dyn_key})")
         if "IpProtocol" not in perm:
             raise ValueError(f"AWS SG permission #{perm_idx} missing required IpProtocol")
 
@@ -344,7 +372,7 @@ def _parse_aws_sg(perms: list[Any], egress: bool) -> list[Rule]:
         ipv6_ranges = perm.get("Ipv6Ranges", [])
         if not isinstance(ip_ranges, list) or not isinstance(ipv6_ranges, list):
             raise ValueError("AWS SG IpRanges and Ipv6Ranges must be lists")
-        if not ip_ranges and not ipv6_ranges:
+        if not ip_ranges and not ipv6_ranges and not (allow_dynamic_refs and has_dyn_ref):
             raise ValueError(f"AWS SG permission #{perm_idx} has no IpRanges or Ipv6Ranges")
 
         for rng_idx, rng in enumerate(ip_ranges, 1):
@@ -382,6 +410,8 @@ def parse_aws_json(doc: Any, egress: bool = False) -> list[Rule]:
     eg = require_strict_bool(egress, "egress")
     try:
         if isinstance(doc, dict):
+            if doc.get("NextToken") not in (None, ""):
+                raise ValueError("truncated AWS paginated export (NextToken present); fetch all pages first")
             wrappers = [key for key in ("NetworkAcls", "SecurityGroups") if key in doc]
             if len(wrappers) > 1:
                 raise ValueError("ambiguous JSON containing both NetworkAcls and SecurityGroups")
@@ -404,15 +434,18 @@ def parse_aws_json(doc: Any, egress: bool = False) -> list[Rule]:
                 raise ValueError("AWS NACL Entries must be a list")
             return _parse_aws_nacl(doc["Entries"], eg)
 
-        sg_key = "IpPermissionsEgress" if eg else "IpPermissions"
-        other_sg_key = "IpPermissions" if eg else "IpPermissionsEgress"
-        if sg_key in doc:
+        if has_sg:
+            sg_key = "IpPermissionsEgress" if eg else "IpPermissions"
+            other_sg_key = "IpPermissions" if eg else "IpPermissionsEgress"
+            if sg_key not in doc:
+                direction = "--egress" if eg else "ingress"
+                raise ValueError(f"AWS Security Group JSON missing '{sg_key}' for {direction}")
             if not isinstance(doc[sg_key], list):
                 raise ValueError(f"AWS SG {sg_key} must be a list")
             if other_sg_key in doc:
                 if not isinstance(doc[other_sg_key], list):
                     raise ValueError(f"AWS SG {other_sg_key} must be a list")
-                _parse_aws_sg(doc[other_sg_key], not eg)
+                _parse_aws_sg(doc[other_sg_key], not eg, allow_dynamic_refs=True)
             return _parse_aws_sg(doc[sg_key], eg)
     except (KeyError, TypeError, AttributeError, OverflowError) as err:
         raise ValueError(f"malformed AWS JSON: {err}") from None
@@ -436,19 +469,20 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _flush_cisco_block(
-    block_items: list[tuple[int | None, bool, Rule]],
+    block_items: list[tuple[int | None, str, Rule]],
     is_named_block: bool,
 ) -> list[Rule]:
     """Sort sequenced Cisco ACL rules ascending by sequence number; reject duplicates/mixing."""
     if not block_items:
         return []
-    seqs = [seq for seq, _is_cisco, _rule in block_items]
-    all_cisco = all(is_cisco for _seq, is_cisco, _rule in block_items)
+    seqs = [seq for seq, _act, _rule in block_items]
+    all_cisco = all(act in {"permit", "deny"} for _seq, act, _rule in block_items)
+    has_permit = any(act == "permit" for _seq, act, _rule in block_items)
     has_seq = any(seq is not None for seq in seqs)
     has_unseq = any(seq is None for seq in seqs)
-    enforce_seq = is_named_block or (all_cisco and has_seq)
+    enforce_seq = is_named_block or (all_cisco and has_permit and has_seq)
     if not enforce_seq:
-        return [rule for _seq, _is_cisco, rule in block_items]
+        return [rule for _seq, _act, rule in block_items]
     if has_seq and has_unseq:
         raise ValueError("ambiguous mix of sequenced and unsequenced rules inside a Cisco ACL")
     if has_seq:
@@ -459,7 +493,7 @@ def _flush_cisco_block(
                 raise ValueError(f"duplicate Cisco IOS sequence number #{seq} in ACL block")
             seen.add(seq)
         block_items.sort(key=lambda item: item[0] or 0)
-    return [rule for _seq, _is_cisco, rule in block_items]
+    return [rule for _seq, _act, rule in block_items]
 
 
 def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> list[Rule]:
@@ -500,7 +534,7 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
         raise ValueError("--chain is only supported for Linux iptables-save input")
 
     rules: list[Rule] = []
-    block_items: list[tuple[int | None, bool, Rule]] = []
+    block_items: list[tuple[int | None, str, Rule]] = []
     current_af: int | None = None
     seen_named_afs: set[int] = set()
     numbered_acl_id: str | None = None
@@ -585,8 +619,8 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
             raise ValueError(f"line {lineno}: Cisco access-list only supports 'permit'/'deny', got '{tokens[pos]}'")
 
         strict_cisco = in_cisco_acl or action == "permit"
-        if strict_cisco and seq_num is not None and seq_num <= 0:
-            raise ValueError(f"line {lineno}: Cisco IOS sequence number must be >= 1, got {seq_num}")
+        if seq_num is not None and seq_num <= 0:
+            raise ValueError(f"line {lineno}: rule sequence number must be >= 1, got {seq_num}")
 
         is_cisco = action in {"permit", "deny"}
         proto_span = parse_proto(tokens[pos + 1], allow_minus_one=False)
@@ -617,7 +651,7 @@ def parse_policy(text: str, egress: bool = False, chain: str | None = None) -> l
             daf,
             effective_paf,
         )
-        block_items.append((seq_num, is_cisco, rule))
+        block_items.append((seq_num, action, rule))
 
     rules.extend(_flush_cisco_block(block_items, current_af is not None))
     return rules
