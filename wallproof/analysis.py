@@ -50,16 +50,26 @@ def fmt_witness(
             rid, allow = "(def)", default_allow
         return f"{'ALLOW' if allow else 'DENY'} {rid}"
 
+    packet_str = (
+        f"{src_str} -> {dst_str}/{proto_str}"
+        if proto in {1, 58}
+        else f"{src_str} -> {dst_str}:{port}/{proto_str}"
+    )
     return {
-        "packet": f"{src_str} -> {dst_str}:{port}/{proto_str}",
+        "packet": packet_str,
         "old": format_decision(rules_a, idx_a, def_a),
         "new": format_decision(rules_b, idx_b, def_b),
     }
 
 
-def _collapse_source_cidrs(boxes: list[tuple[str, FullBox4D]], af: int, kind: str) -> list[str]:
-    """Collapse source IP ranges of all collected boxes of a given kind into minimal CIDRs."""
-    nets = [net for box_kind, box in boxes if box_kind == kind for net in ip_cidrs(af, box[2])]
+def _collapse_box_cidrs(
+    boxes: list[tuple[str, FullBox4D]],
+    af: int,
+    kind: str,
+    axis: int = 2,
+) -> list[str]:
+    """Collapse source (axis=2) or destination (axis=3) IP spans of collected boxes into CIDRs."""
+    nets = [net for box_kind, box in boxes if box_kind == kind for net in ip_cidrs(af, box[axis])]
     return [str(net) for net in ipaddress.collapse_addresses(nets)]
 
 
@@ -78,11 +88,14 @@ def run_diff(
     def_a: bool = False,
     def_b: bool = False,
     max_states: int = 100000,
+    egress: bool = False,
 ) -> dict[str, Any]:
     """Compare two policies across all active IP families and return witnesses and CIDRs."""
     state_limit = validate_max_states(max_states)
     require_strict_bool(def_a, "def_a")
     require_strict_bool(def_b, "def_b")
+    eg = require_strict_bool(egress, "egress")
+    cidr_axis = 3 if eg else 2
     families: list[dict[str, Any]] = []
 
     for af in _active_families(rules_a + rules_b):
@@ -97,13 +110,14 @@ def run_diff(
             "boxes": res["boxes"],
             "leak_info": fmt_witness(res["leak_witness"], af, fa, fb, def_a, def_b),
             "tight_info": fmt_witness(res["tight_witness"], af, fa, fb, def_a, def_b),
-            "leaked_cidrs": _collapse_source_cidrs(res["boxes"], af, "leak"),
-            "tight_cidrs": _collapse_source_cidrs(res["boxes"], af, "tight"),
+            "leaked_cidrs": _collapse_box_cidrs(res["boxes"], af, "leak", axis=cidr_axis),
+            "tight_cidrs": _collapse_box_cidrs(res["boxes"], af, "tight", axis=cidr_axis),
         })
 
     is_equiv = all(fam["leaked"] == 0 and fam["tightened"] == 0 for fam in families)
     return {
         "verdict": "EQUIVALENT" if is_equiv else "NOT_EQUIVALENT",
+        "egress": eg,
         "families": families,
     }
 
@@ -165,12 +179,18 @@ def run_verify(
     results: list[dict[str, Any]] = []
 
     for rid, want, af_q, box in specs:
-        diff_res = run_diff([(rid, want, af_q, box)] + rules, rules, def_allow, def_allow, state_limit)
-        fams = diff_res["families"]
-        metric_key = "tightened" if want else "leaked"
-        witness_key = "tight_info" if want else "leak_info"
-        violations = sum(fam[metric_key] for fam in fams)
-        witness = next((fam[witness_key] for fam in fams if fam[witness_key]), None)
+        required_afs = [af_q] if af_q else _active_families(rules)
+        spec_rule: Rule = (rid, want, af_q, box)
+        violations = 0
+        witness: dict[str, str] | None = None
+        for af in required_afs:
+            fa = family_rules([spec_rule] + rules, af)
+            fb = family_rules(rules, af)
+            res = diff_family(fa, fb, def_allow, def_allow, af, state_limit)
+            violations += res["tightened"] if want else res["leaked"]
+            if witness is None:
+                raw_w = res["tight_witness"] if want else res["leak_witness"]
+                witness = fmt_witness(raw_w, af, fa, fb, def_allow, def_allow)
         results.append({
             "spec": rid,
             "expect": "ALLOW" if want else "DENY",

@@ -193,5 +193,5 @@ def write_sarif(
 ) -> dict[str, Any]:
     """Serialize a deterministic OASIS SARIF 2.1.0 report to disk and return the dict."""
     doc = build_sarif(cmd, target_file, report, shadows, shadow_file=shadow_file)
-    pathlib.Path(path).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    pathlib.Path(path).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8", newline="\n")
     return doc

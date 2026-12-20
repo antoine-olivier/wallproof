@@ -239,15 +239,30 @@ def shadow_family(rules: list[FamilyRule], af: int, max_states: int = 100000) ->
     dead: list[dict[str, Any]] = []
 
     for idx, (rid, allow, rbox) in enumerate(rules):
+        tick(budget)
         prev_mask = 0
         for earlier_idx in range(idx):
             earlier_box = rules[earlier_idx][2]
             if all(earlier_box[d][0] < rbox[d][1] and earlier_box[d][1] > rbox[d][0] for d in range(4)):
                 prev_mask |= 1 << earlier_idx
+                if all(earlier_box[d][0] <= rbox[d][0] and earlier_box[d][1] >= rbox[d][1] for d in range(4)):
+                    break
         if not prev_mask:
             continue
 
-        _, _, cover_wild = prep_policy(rules[:idx], rbox)
+        cover_wild = [prev_mask] * 5
+        for dim in range(3, -1, -1):
+            r_lo, r_hi = rbox[dim]
+            dim_iv = intervals[dim]
+            mask_d = 0
+            rem = cover_wild[dim + 1]
+            while rem:
+                bit = rem & -rem
+                rem &= rem - 1
+                e_lo, e_hi = dim_iv[bit.bit_length() - 1]
+                if e_lo <= r_lo and e_hi >= r_hi:
+                    mask_d |= bit
+            cover_wild[dim] = mask_d
 
         @functools.lru_cache(maxsize=None)
         def cover_node(dim: int, mask: int) -> tuple[bool, int]:
@@ -270,7 +285,12 @@ def shadow_family(rules: list[FamilyRule], af: int, max_states: int = 100000) ->
 
         is_covered, used_mask = cover(0, prune(prev_mask, cover_wild[0]))
         if is_covered:
-            covering_rules = [rules[i] for i in range(idx) if used_mask & (1 << i)]
+            covering_rules: list[FamilyRule] = []
+            rem_used = used_mask
+            while rem_used:
+                bit = rem_used & -rem_used
+                rem_used &= rem_used - 1
+                covering_rules.append(rules[bit.bit_length() - 1])
             dead.append({
                 "af": af_val,
                 "rule": rid,

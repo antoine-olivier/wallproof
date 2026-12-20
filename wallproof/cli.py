@@ -9,6 +9,7 @@ import sys
 from typing import Any
 
 from .analysis import run_diff, run_shadow, run_verify
+from .iptables import looks_like_iptables
 from .models import MAX_INPUT_BYTES, BudgetExceeded
 from .parsers import parse_policy
 from .sarif import write_sarif
@@ -21,17 +22,44 @@ _EXPECTED_ARGS: dict[str, int] = {
     "verify": 2,
 }
 
+_CLI_EPILOG = """examples:
+  python wallproof.py demo --svg leak_map.svg --sarif report.sarif
+  python wallproof.py diff old.acl new.json --default-old deny --default-new allow
+  python wallproof.py diff iptables.rules cisco.acl --chain FORWARD
+  python wallproof.py shadow old.acl --json
+  python wallproof.py verify policy.acl invariants.txt
+"""
+
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="wallproof",
         description="Exact IPv4/IPv6 firewall equivalence, shadowing, and security invariant prover.",
+        epilog=_CLI_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("cmd", choices=["diff", "shadow", "verify", "demo"])
     parser.add_argument("files", nargs="*")
     parser.add_argument("--svg", help="Write a 2D SVG Leak Map (supported on demo and diff).")
     parser.add_argument("--sarif", help="Write an OASIS SARIF 2.1.0 security report (all commands).")
-    parser.add_argument("--default", choices=["deny", "allow"], default="deny")
+    parser.add_argument(
+        "--default",
+        choices=["deny", "allow"],
+        default=None,
+        help="Default fallback policy when no rule matches (default: deny; not valid on shadow).",
+    )
+    parser.add_argument(
+        "--default-old",
+        choices=["deny", "allow"],
+        default=None,
+        help="Override default fallback policy for the old (first) file on diff.",
+    )
+    parser.add_argument(
+        "--default-new",
+        choices=["deny", "allow"],
+        default=None,
+        help="Override default fallback policy for the new (second) file on diff.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
     parser.add_argument("--egress", action="store_true", help="Parse AWS egress or iptables OUTPUT rules.")
     parser.add_argument(
@@ -46,14 +74,15 @@ def _format_shadow_lines(shadows: list[dict[str, Any]]) -> list[str]:
     return [f"  DEAD {item['rule']} ({item['action']}) <- {item['shadowed_by']}" for item in shadows]
 
 
-def _format_diff_family(fam: dict[str, Any]) -> str:
+def _format_diff_family(fam: dict[str, Any], egress: bool = False) -> str:
     line = f"  IPv{fam['af']}: leaked={fam['leaked']} tightened={fam['tightened']} states={fam['states']}"
     for label, key in (("LEAK ", "leak_info"), ("TIGHT", "tight_info")):
         info = fam[key]
         if info:
             line += f"\n    {label}: {info['packet']} ({info['old']} vs {info['new']})"
     if fam["leaked_cidrs"]:
-        line += f"\n    CIDRs: {', '.join(fam['leaked_cidrs'][:6])}"
+        cidr_label = "Dest CIDRs" if egress else "CIDRs"
+        line += f"\n    {cidr_label}: {', '.join(fam['leaked_cidrs'][:6])}"
     return line
 
 
@@ -65,11 +94,16 @@ def _format_verify_item(item: dict[str, Any]) -> str:
     return line
 
 
-def _load_policy_file(path: str, egress: bool, chain: str | None = None) -> list[Any]:
-    file_path = pathlib.Path(path)
-    if file_path.stat().st_size > MAX_INPUT_BYTES:
+def _read_policy_text(path: str) -> str:
+    """Read a policy file with a hard byte ceiling before UTF-8 decoding (no stat TOCTOU)."""
+    with open(path, "rb") as handle:
+        raw = handle.read(MAX_INPUT_BYTES + 1)
+    if len(raw) > MAX_INPUT_BYTES:
         raise ValueError(f"policy file exceeds {MAX_INPUT_BYTES} byte safety limit: {path}")
-    return parse_policy(file_path.read_text(encoding="utf-8"), egress=egress, chain=chain)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as err:
+        raise ValueError(f"invalid UTF-8 in policy file {path}: {err}") from None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -87,10 +121,22 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--sarif path cannot be empty")
     if args.chain is not None and not args.chain.strip():
         parser.error("--chain cannot be empty")
+    if args.chain is not None and args.cmd == "demo":
+        parser.error("--chain is not supported for demo")
+    if args.egress and args.cmd == "demo":
+        parser.error("--egress is not supported for demo")
+    if args.cmd == "shadow" and any(
+        flag is not None for flag in (args.default, args.default_old, args.default_new)
+    ):
+        parser.error("--default flags are not supported for shadow")
+    if args.cmd != "diff" and (args.default_old is not None or args.default_new is not None):
+        parser.error("--default-old and --default-new are only supported for diff")
     if args.max_states <= 0:
         parser.error("--max-states must be a positive integer")
 
-    default_allow = args.default == "allow"
+    default_base = args.default or "deny"
+    def_old = (args.default_old or default_base) == "allow"
+    def_new = (args.default_new or default_base) == "allow"
     max_states = args.max_states
     fixtures_dir = pathlib.Path(__file__).resolve().parent.parent / "fixtures"
     if args.cmd == "demo":
@@ -103,7 +149,18 @@ def main(argv: list[str] | None = None) -> int:
         sarif_shadow_target = None
 
     try:
-        policies = [_load_policy_file(path, args.egress, args.chain) for path in files]
+        raw_texts = [_read_policy_text(path) for path in files]
+        is_ipt = [looks_like_iptables(txt.lstrip("\ufeff")) for txt in raw_texts]
+        if args.chain is not None:
+            if args.cmd == "verify" and not is_ipt[0]:
+                raise ValueError("--chain requires an iptables-save policy file")
+            if args.cmd in {"diff", "shadow"} and not any(is_ipt):
+                raise ValueError("--chain requires an iptables-save policy file")
+
+        policies = [
+            parse_policy(txt, egress=args.egress, chain=args.chain if ipt else None)
+            for txt, ipt in zip(raw_texts, is_ipt)
+        ]
         if args.cmd == "shadow":
             shadows = run_shadow(policies[0], max_states=max_states)
             if args.sarif:
@@ -112,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
             lines = _format_shadow_lines(shadows) or ["0 shadowed"]
             exit_code = int(bool(shadows))
         elif args.cmd == "verify":
-            verify_res = run_verify(policies[0], policies[1], def_allow=default_allow, max_states=max_states)
+            verify_res = run_verify(policies[0], policies[1], def_allow=def_old, max_states=max_states)
             if args.sarif:
                 write_sarif(args.sarif, "verify", sarif_target, verify_res)
             payload = verify_res
@@ -121,7 +178,14 @@ def main(argv: list[str] | None = None) -> int:
             ]
             exit_code = int(verify_res["verdict"] != "PASS")
         else:
-            report = run_diff(policies[0], policies[1], default_allow, default_allow, max_states)
+            report = run_diff(
+                policies[0],
+                policies[1],
+                def_old,
+                def_new,
+                max_states,
+                egress=args.egress,
+            )
             shadows = run_shadow(policies[0], max_states=max_states) if args.cmd == "demo" else []
             if args.svg:
                 render_svg(report, args.svg, shadows)
@@ -129,12 +193,13 @@ def main(argv: list[str] | None = None) -> int:
                 write_sarif(args.sarif, args.cmd, sarif_target, report, shadows, shadow_file=sarif_shadow_target)
             payload = {
                 **report,
-                "shadowed": shadows,
                 "families": [{k: v for k, v in fam.items() if k != "boxes"} for fam in report["families"]],
             }
+            if args.cmd == "demo":
+                payload["shadowed"] = shadows
             lines = (
                 [f"Verdict: {report['verdict']}"]
-                + [_format_diff_family(fam) for fam in report["families"]]
+                + [_format_diff_family(fam, egress=args.egress) for fam in report["families"]]
                 + _format_shadow_lines(shadows)
             )
             exit_code = int(report["verdict"] != "EQUIVALENT")
