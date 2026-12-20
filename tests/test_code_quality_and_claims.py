@@ -128,6 +128,51 @@ class CodeQualityAndClaimsMatrixTests(unittest.TestCase):
         assert m_muts is not None
         self.assertEqual(int(m_muts.group(1)), actual_mutants)
         self.assertEqual(int(m_muts.group(2)), actual_mutants)
+
+        # Verify headline oracle (445), algebraic (200), and fuzz (1,500) counts against test AST loop bounds
+        def _first_range_arg(filename: str, method_name: str) -> int:
+            tree = ast.parse((TESTS_DIR / filename).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and node.name == method_name:
+                    for sub in ast.walk(node):
+                        if (
+                            isinstance(sub, ast.Call)
+                            and isinstance(sub.func, ast.Name)
+                            and sub.func.id == "range"
+                            and len(sub.args) == 1
+                            and isinstance(sub.args[0], ast.Constant)
+                            and type(sub.args[0].value) is int
+                        ):
+                            return sub.args[0].value
+            raise AssertionError(f"range(N) loop not found in {filename}:{method_name}")
+
+        actual_worlds = (
+            _first_range_arg("test_wallproof_hostile.py", "test_oracle_200_random_miniworlds_default_deny")
+            + _first_range_arg("test_wallproof_hostile.py", "test_oracle_60_random_miniworlds_default_allow")
+            + _first_range_arg("test_wallproof_hostile.py", "test_oracle_40_random_miniworlds_asymmetric_defaults")
+            + _first_range_arg("test_wallproof_hostile.py", "test_oracle_any_proto_and_icmp_miniworld")
+            + _first_range_arg("test_wallproof_hostile.py", "test_verify_differential_oracle_20_random_worlds")
+            + _first_range_arg("test_differential_oracle.py", "test_100_random_miniworlds_exact_diff_and_shadow")
+        )
+        actual_alg = _first_range_arg(
+            "test_precision_hostile.py", "test_metamorphic_algebraic_laws_200_seeded_random_policies"
+        )
+        actual_fuzz = _first_range_arg(
+            "test_precision_hostile.py", "test_adversarial_parser_fuzzing_1500_mutated_inputs_never_crash_unhandled"
+        )
+        m_worlds = re.search(r"\*\*(\d+)\s+brute-forced mini-worlds\*\*", readme_text)
+        self.assertIsNotNone(m_worlds)
+        assert m_worlds is not None
+        self.assertEqual(int(m_worlds.group(1)), actual_worlds)
+        m_alg = re.search(r"\*\*(\d+)\s+seeded random dual-stack policies\*\*", readme_text)
+        self.assertIsNotNone(m_alg)
+        assert m_alg is not None
+        self.assertEqual(int(m_alg.group(1)), actual_alg)
+        m_fuzz = re.search(r"\*\*([\d,]+)\s+mutated hostile inputs\*\*", readme_text)
+        self.assertIsNotNone(m_fuzz)
+        assert m_fuzz is not None
+        self.assertEqual(int(m_fuzz.group(1).replace(",", "")), actual_fuzz)
+
         for section in (
             "### 1. Empty Inputs",
             "### 2. Malformed Inputs",

@@ -1,7 +1,7 @@
 """Deterministic in-memory AST self-mutation testing suite (100% real-suite kill-rate gate).
 
 Verifies non-circular fault detection across wallproof's REAL test suite (zero private helpers):
-42 surgical semantic bugs are injected across ALL 8 production modules in memory (zero files
+46 surgical semantic bugs are injected across ALL 8 production modules in memory (zero files
 touched on disk), and every single mutant must be KILLED by real `unittest.TestCase` methods
 dynamically loaded from the main test suite (0 surviving mutants allowed).
 """
@@ -217,7 +217,7 @@ def _disable_shadow_ipt_policy_skip(fn: ast.FunctionDef) -> bool:
     for node in ast.walk(fn):
         if isinstance(node, ast.If) and any(isinstance(s, ast.Continue) for s in node.body):
             for sub in ast.walk(node.test):
-                if isinstance(sub, ast.Constant) and sub.value == "IPT:":
+                if isinstance(sub, ast.Name) and sub.id == "builtin_ipt_policies":
                     node.test = ast.Constant(value=False)
                     return True
     return False
@@ -409,9 +409,9 @@ def _disable_active_families_default_check(fn: ast.FunctionDef) -> bool:
 
 
 def _disable_strict_line_sep_check(fn: ast.FunctionDef) -> bool:
-    """Disable forbidden Unicode/control line-separator check in `split_strict_lines`."""
+    """Disable the entire forbidden control/line-separator loop in `split_strict_lines`."""
     for node in ast.walk(fn):
-        if isinstance(node, ast.For) and isinstance(node.iter, ast.Name) and node.iter.id == "_FORBIDDEN_LINE_SEPS":
+        if isinstance(node, ast.For) and isinstance(node.iter, ast.Name) and node.iter.id == "normalized":
             node.body = [ast.Pass()]
             return True
     return False
@@ -465,6 +465,47 @@ def _disable_cli_samefile_guard(fn: ast.FunctionDef) -> bool:
     return False
 
 
+def _weaken_nacl_egress_bool_check(fn: ast.FunctionDef) -> bool:
+    """Replace `require_strict_bool(entry['Egress'], 'Egress')` with `bool(entry['Egress'])`."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "require_strict_bool":
+            if len(node.args) == 2 and isinstance(node.args[1], ast.Constant) and node.args[1].value == "Egress":
+                node.func = ast.Name(id="bool", ctx=ast.Load())
+                node.args = [node.args[0]]
+                return True
+    return False
+
+
+def _disable_unicode_ws_guard(fn: ast.FunctionDef) -> bool:
+    """Disable `ch.isspace()` non-ASCII whitespace check inside `split_strict_lines` (allows NBSP \\u00a0)."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            for idx, val in enumerate(node.values):
+                if isinstance(val, ast.Call) and isinstance(val.func, ast.Attribute) and val.func.attr == "isspace":
+                    node.values[idx] = ast.Constant(value=False)
+                    return True
+    return False
+
+
+def _disable_svg_tight_maybe(fn: ast.FunctionDef) -> bool:
+    """Disable `tight_maybe` upgrade when `leaked_cidrs_truncated` is True in `render_svg`."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Constant) and node.value == "tight_maybe":
+            node.value = "tight"
+            return True
+    return False
+
+
+def _disable_cli_win_trailing_dot_strip(fn: ast.FunctionDef) -> bool:
+    """Disable Windows trailing dot/space normalization inside `_canonical_path_key`."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
+            if any(isinstance(c, ast.Constant) and c.value == "nt" for c in node.test.comparators):
+                node.test = ast.Constant(value=False)
+                return True
+    return False
+
+
 def _invert_cli_diff_exit_code(fn: ast.FunctionDef) -> bool:
     for node in ast.walk(fn):
         if isinstance(node, ast.Assign):
@@ -494,7 +535,7 @@ def _disable_cli_chain_requires_iptables(fn: ast.FunctionDef) -> bool:
 
 class SelfMutationKillRateTests(unittest.TestCase):
     def test_surgical_ast_mutants_across_all_8_modules_killed_by_real_suite(self) -> None:
-        """Verify 42/42 injected semantic bugs across ALL 8 production modules are killed by real tests."""
+        """Verify 46/46 injected semantic bugs across ALL 8 production modules are killed by real tests."""
         mutants: list[
             tuple[
                 str,
@@ -683,6 +724,22 @@ class SelfMutationKillRateTests(unittest.TestCase):
              _disable_cli_samefile_guard,
              "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
              "test_v5_p1_cli_samefile_shadow_policy_guard_api_parity_and_work_budget"),
+            ("M43_parsers_nacl_egress", mod_parsers, "parsers.py", "_parse_aws_nacl",
+             _weaken_nacl_egress_bool_check,
+             "tests.test_precision_hostile", "MalformedInputContractTests",
+             "test_aws_nacl_rejects_string_egress_bool_coercion"),
+            ("M44_models_unicode_ws", mod_models, "models.py", "split_strict_lines",
+             _disable_unicode_ws_guard,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_v6_p0_unicode_whitespace_and_iptables_quoted_directives"),
+            ("M45_svg_tight_maybe", mod_svg, "svg.py", "render_svg",
+             _disable_svg_tight_maybe,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_v6_p1_aws_strict_keys_svg_tight_maybe_disambig_and_cli_win_norm"),
+            ("M46_cli_win_trail_dot", mod_cli, "cli.py", "_canonical_path_key",
+             _disable_cli_win_trailing_dot_strip,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_v6_p1_aws_strict_keys_svg_tight_maybe_disambig_and_cli_win_norm"),
         ]
 
         covered_modules = {filename for _, _, filename, _, _, _, _, _ in mutants}
