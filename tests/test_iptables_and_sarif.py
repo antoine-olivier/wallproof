@@ -336,6 +336,7 @@ class Sarif210OutputContractTests(unittest.TestCase):
             wallproof.parse_policy("allow tcp 10.0.0.1/32 any 8443"),
         )
         rel_doc = wallproof.build_sarif("diff", "dir with spaces/new #1.acl", rep)
+        self.assertEqual(rel_doc["runs"][0]["results"][0]["level"], "error")
         rel_uri = rel_doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
         self.assertEqual(rel_uri, "dir%20with%20spaces/new%20%231.acl")
 

@@ -1,12 +1,17 @@
+"""Independent brute-force differential oracle and scale benchmark test suite."""
+
+from __future__ import annotations
+
+import io
 import ipaddress
 import json
 import pathlib
 import random
-import sys
+import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import wallproof
 
 
@@ -229,8 +234,6 @@ class DifferentialOracleAndSpikeTests(unittest.TestCase):
             wallproof.run_diff(ra, rb, max_states=5)
 
     def test_cli_demo_svg_and_determinism(self) -> None:
-        import io, pathlib, tempfile
-        from contextlib import redirect_stdout
         with tempfile.TemporaryDirectory() as td:
             svg1 = pathlib.Path(td) / "map1.svg"
             svg2 = pathlib.Path(td) / "map2.svg"

@@ -1,14 +1,15 @@
-"""Deterministic in-memory AST self-mutation testing suite (100% mutant kill-rate gate).
+"""Deterministic in-memory AST self-mutation testing suite (100% real-suite kill-rate gate).
 
-Proves that wallproof's test suite is genuinely non-circular: 20 surgical semantic bugs are
-injected into the live production modules in memory (zero files touched on disk), and every
-single mutant must be KILLED by the corresponding test checks (0 surviving mutants allowed).
+Proves that wallproof's REAL test suite (zero private helper checks) is genuinely non-circular:
+24 surgical semantic bugs are injected across ALL 8 production modules in memory (zero files
+touched on disk), and every single mutant must be KILLED by real `unittest.TestCase` methods
+dynamically loaded from the main test suite (0 surviving mutants allowed).
 """
 
 from __future__ import annotations
 
 import ast
-import json
+import importlib
 import pathlib
 import time
 import types
@@ -17,13 +18,26 @@ from typing import Callable
 
 import wallproof
 import wallproof.analysis as mod_analysis
+import wallproof.cli as mod_cli
 import wallproof.fdd as mod_fdd
 import wallproof.iptables as mod_iptables
 import wallproof.models as mod_models
 import wallproof.parsers as mod_parsers
 import wallproof.sarif as mod_sarif
+import wallproof.svg as mod_svg
 
 PKG_DIR = pathlib.Path(__file__).resolve().parent.parent / "wallproof"
+_WALLPROOF_MODULES: tuple[types.ModuleType, ...] = (
+    wallproof,
+    mod_models,
+    mod_fdd,
+    mod_analysis,
+    mod_parsers,
+    mod_iptables,
+    mod_sarif,
+    mod_svg,
+    mod_cli,
+)
 
 
 def _compile_mutated_function(
@@ -52,6 +66,16 @@ def _compile_mutated_function(
     ns: dict = dict(module.__dict__)
     exec(compile(mod_ast, f"<mutant:{filename}:{func_name}>", "exec"), ns)
     return ns[func_name]
+
+
+def _run_real_test(module_name: str, class_name: str, method_name: str) -> bool:
+    """Execute one real unittest method from wallproof's suite and return True iff it passed."""
+    test_mod = importlib.import_module(module_name)
+    test_cls = getattr(test_mod, class_name)
+    suite = unittest.TestSuite([test_cls(method_name)])
+    result = unittest.TestResult()
+    suite.run(result)
+    return result.wasSuccessful()
 
 
 def _replace_first_cmp(old_op: type[ast.cmpop], new_op: type[ast.cmpop]) -> Callable[[ast.FunctionDef], bool]:
@@ -105,172 +129,36 @@ def _replace_bool_op(old_op: type[ast.boolop], new_op: type[ast.boolop]) -> Call
     return _transform
 
 
-def _swap_verify_metric_polarity(fn: ast.FunctionDef) -> bool:
+def _mutate_active_families_miss_af0(fn: ast.FunctionDef) -> bool:
     for node in ast.walk(fn):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "metric_key" and isinstance(node.value, ast.IfExp):
-                    node.value.body, node.value.orelse = node.value.orelse, node.value.body
-                    return True
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.NotEq):
+            node.ops[0] = ast.Eq()
+            node.comparators[0] = ast.Constant(value=6)
+            return True
     return False
 
 
-def _check_strict_int() -> None:
-    try:
-        mod_models.require_strict_int(True, "port")
-    except ValueError:
-        return
-    raise AssertionError("Mutant survived: bool accepted as strict int")
+def _disable_shadow_uncovered_abort(fn: ast.FunctionDef) -> bool:
+    for node in ast.walk(fn):
+        if (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.UnaryOp)
+            and isinstance(node.test.op, ast.Not)
+            and isinstance(node.test.operand, ast.Name)
+            and node.test.operand.id == "covered"
+        ):
+            node.test = ast.Constant(value=False)
+            return True
+    return False
 
 
-def _check_max_states_zero() -> None:
-    try:
-        mod_models.validate_max_states(0)
-    except ValueError:
-        return
-    raise AssertionError("Mutant survived: max_states=0 accepted")
-
-
-def _check_tick_exact_one() -> None:
-    budget = [1]
-    mod_models.tick(budget)  # Must succeed when budget hits 0
-
-
-def _check_validate_af() -> None:
-    try:
-        mod_models.validate_af(0)
-    except ValueError:
-        return
-    raise AssertionError("Mutant survived: af=0 accepted by validate_af")
-
-
-def _check_prune_keeps_winner() -> None:
-    assert mod_fdd.prune(0b111, 0b010) == 0b011, "prune must keep winning wildcard bit"
-
-
-def _check_sweep_adjacent_spans() -> None:
-    active, events = mod_fdd.sweep_events(0, 10, [(0, 5), (5, 10), (10, 15)], 0b111)
-    assert active == 0b001 and events == {5: 0b011}, f"Bad sweep: {active}, {events}"
-
-
-def _check_prep_wildcard_and() -> None:
-    rules = [("R1", True, ((6, 7), (0, 65536), (0, 1 << 32), (0, 1 << 32)))]
-    _, _, wild = mod_fdd.prep_policy(rules, ((0, 256), (0, 65536), (0, 1 << 32), (0, 1 << 32)))
-    assert wild[0] == 0 and wild[1] == 1, f"Non-wildcard proto misclassified: {wild}"
-
-
-def _check_diff_equiv_verdict() -> None:
-    pol = wallproof.parse_policy("allow tcp 10.0.0.0/24 any 443")
-    res = mod_analysis.run_diff(pol, pol)
-    assert res["verdict"] == "EQUIVALENT" and res["families"][0]["leaked"] == 0
-
-
-def _check_shadow_cooperative_2way() -> None:
-    pol = mod_fdd.family_rules(
-        wallproof.parse_policy(
-            "allow tcp 10.0.0.0/25 any 443\n"
-            "drop tcp 10.0.0.128/25 any 443\n"
-            "drop tcp 10.0.0.0/24 any 443\n"
-        ),
-        4,
-    )
-    dead = mod_fdd.shadow_family(pol, 4)
-    assert len(dead) == 1 and dead[0]["cooperative"] is True
-
-
-def _check_active_families_af0() -> None:
-    r_any = wallproof.parse_policy("allow any any any")
-    res = mod_analysis.run_diff(r_any, [])
-    assert [f["af"] for f in res["families"]] == [4, 6]
-
-
-def _check_verify_metric_polarity() -> None:
-    pol = wallproof.parse_policy("allow tcp 10.0.0.1/32 10.0.0.2/32 443")
-    spec = wallproof.parse_policy("deny tcp 10.0.0.1/32 10.0.0.2/32 443")
-    assert mod_analysis.run_verify(pol, spec)["verdict"] == "FAIL"
-
-
-def _check_verify_empty_specs() -> None:
-    pol = wallproof.parse_policy("allow tcp any any 443")
-    try:
-        mod_analysis.run_verify(pol, [])
-    except ValueError:
-        return
-    raise AssertionError("Mutant survived: empty verify specs allowed")
-
-
-def _check_port_span_single() -> None:
-    assert mod_parsers.port_span(0, 0) == (0, 1)
-    assert mod_parsers.port_span(443, 443) == (443, 444)
-
-
-def _check_cisco_non_contiguous_wildcard() -> None:
-    try:
-        mod_parsers.parse_policy("permit tcp 10.0.0.0 0.0.255.0 any eq 443")
-    except ValueError:
-        return
-    raise AssertionError("Mutant survived: non-contiguous Cisco wildcard accepted")
-
-
-def _check_duplicate_json_keys() -> None:
-    raw = '{"Entries":[{"RuleNumber":10,"Protocol":"6","RuleAction":"deny","RuleAction":"allow","CidrBlock":"0.0.0.0/0"}]}'
-    try:
-        mod_parsers.parse_policy(raw)
-    except ValueError:
-        return
-    raise AssertionError("Mutant survived: duplicate JSON keys accepted")
-
-
-def _check_nacl_icmp_negative_type() -> None:
-    raw = json.dumps({
-        "Entries": [{
-            "RuleNumber": 10,
-            "Protocol": "1",
-            "RuleAction": "allow",
-            "CidrBlock": "0.0.0.0/0",
-            "IcmpTypeCode": {"Type": -999, "Code": -1},
-        }]
-    })
-    try:
-        mod_parsers.parse_policy(raw)
-    except ValueError:
-        return
-    raise AssertionError("Mutant survived: ICMP Type -999 accepted")
-
-
-def _check_nacl_rule_number_bounds() -> None:
-    raw = json.dumps({
-        "Entries": [{"RuleNumber": 0, "Protocol": "6", "RuleAction": "allow", "CidrBlock": "0.0.0.0/0"}]
-    })
-    try:
-        mod_parsers.parse_policy(raw)
-    except ValueError:
-        return
-    raise AssertionError("Mutant survived: NACL RuleNumber 0 accepted")
-
-
-def _check_iptables_multiport_limit() -> None:
-    try:
-        mod_iptables._parse_multiport_dports("1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16")
-    except ValueError:
-        return
-    raise AssertionError("Mutant survived: 16-slot iptables multiport accepted")
-
-
-def _check_iptables_missing_commit() -> None:
-    try:
-        mod_iptables.parse_iptables_save("*filter\n:INPUT DROP [0:0]\n-A INPUT -p tcp --dport 443 -j ACCEPT\n")
-    except ValueError:
-        return
-    raise AssertionError("Mutant survived: truncated iptables table missing COMMIT accepted")
-
-
-def _check_sarif_leak_error_level() -> None:
-    pol_a = wallproof.parse_policy("drop tcp 10.0.0.1/32 any 8443")
-    pol_b = wallproof.parse_policy("allow tcp 10.0.0.1/32 any 8443")
-    rep = mod_analysis.run_diff(pol_a, pol_b)
-    doc = mod_sarif.build_sarif("diff", "new.acl", rep)
-    assert doc["runs"][0]["results"][0]["level"] == "error"
+def _swap_verify_violation_polarity(fn: ast.FunctionDef) -> bool:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id == "violations":
+            if isinstance(node.value, ast.IfExp):
+                node.value.body, node.value.orelse = node.value.orelse, node.value.body
+                return True
+    return False
 
 
 def _disable_nacl_rule_range(fn: ast.FunctionDef) -> bool:
@@ -283,6 +171,7 @@ def _disable_nacl_rule_range(fn: ast.FunctionDef) -> bool:
 
 
 def _disable_nacl_icmp_check(fn: ast.FunctionDef) -> bool:
+    mutated = False
     for node in ast.walk(fn):
         if isinstance(node, ast.Compare):
             if any(isinstance(op, ast.NotEq) for op in node.ops) and any(
@@ -290,30 +179,33 @@ def _disable_nacl_icmp_check(fn: ast.FunctionDef) -> bool:
             ):
                 node.ops = [ast.GtE() for _ in node.ops]
                 node.comparators = [ast.Constant(value=0) for _ in node.comparators]
-                return True
-    return False
+                mutated = True
+    return mutated
 
 
 def _disable_ipt_missing_commit(fn: ast.FunctionDef) -> bool:
     for stmt in reversed(fn.body):
         if isinstance(stmt, ast.If) and any(isinstance(s, ast.Raise) for s in stmt.body):
-            if isinstance(stmt.test, ast.Compare) and isinstance(stmt.test.left, ast.Name) and stmt.test.left.id == "current_table":
+            if (
+                isinstance(stmt.test, ast.Compare)
+                and isinstance(stmt.test.left, ast.Name)
+                and stmt.test.left.id == "current_table"
+            ):
                 stmt.test = ast.Constant(value=False)
                 return True
     return False
 
 
-def _mutate_shadow_cooperative_threshold(fn: ast.FunctionDef) -> bool:
-    for node in ast.walk(fn):
-        if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Gt):
+def _disable_ipt_unknown_chain(fn: ast.FunctionDef) -> bool:
+    for stmt in reversed(fn.body):
+        if isinstance(stmt, ast.If) and any(isinstance(s, ast.Raise) for s in stmt.body):
             if (
-                isinstance(node.left, ast.Call)
-                and isinstance(node.left.func, ast.Name)
-                and node.left.func.id == "len"
-                and isinstance(node.comparators[0], ast.Constant)
-                and node.comparators[0].value == 1
+                isinstance(stmt.test, ast.UnaryOp)
+                and isinstance(stmt.test.op, ast.Not)
+                and isinstance(stmt.test.operand, ast.Name)
+                and stmt.test.operand.id == "target_chain_seen"
             ):
-                node.comparators[0].value = 2
+                stmt.test = ast.Constant(value=False)
                 return True
     return False
 
@@ -326,61 +218,224 @@ def _disable_cisco_wildcard_check(fn: ast.FunctionDef) -> bool:
     return False
 
 
+def _disable_svg_html_escape(fn: ast.FunctionDef) -> bool:
+    class _StripEscape(ast.NodeTransformer):
+        changed = False
+
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "escape"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "html"
+                and node.args
+            ):
+                self.changed = True
+                return node.args[0]
+            return self.generic_visit(node)
+
+    visitor = _StripEscape()
+    visitor.visit(fn)
+    return visitor.changed
+
+
+def _break_svg_egress_axis(fn: ast.FunctionDef) -> bool:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "cidr_axis" and isinstance(node.value, ast.IfExp):
+                    node.value = ast.Constant(value=2)
+                    return True
+    return False
+
+
+def _invert_cli_diff_exit_code(fn: ast.FunctionDef) -> bool:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "exit_code":
+                    for sub in ast.walk(node.value):
+                        if isinstance(sub, ast.Compare) and any(
+                            isinstance(c, ast.Constant) and c.value == "EQUIVALENT" for c in sub.comparators
+                        ):
+                            sub.ops = [ast.Eq()]
+                            return True
+    return False
+
+
+def _disable_cli_chain_requires_iptables(fn: ast.FunctionDef) -> bool:
+    mutated = False
+    for node in ast.walk(fn):
+        if isinstance(node, ast.If):
+            for stmt in node.body:
+                if isinstance(stmt, ast.Raise) and isinstance(stmt.exc, ast.Call):
+                    if stmt.exc.args and isinstance(stmt.exc.args[0], ast.Constant):
+                        if "requires an iptables-save" in str(stmt.exc.args[0].value):
+                            node.test = ast.Constant(value=False)
+                            mutated = True
+    return mutated
+
+
 class SelfMutationKillRateTests(unittest.TestCase):
-    def test_20_surgical_ast_mutants_100_percent_killed(self) -> None:
-        """Verify 20/20 injected semantic bugs across 6 production modules are killed."""
-        mutants: list[tuple[str, types.ModuleType, str, str, Callable[[ast.FunctionDef], bool], Callable[[], None], list[tuple[types.ModuleType, str]]]] = [
-            ("M01_strict_int_bool", mod_models, "models.py", "require_strict_int", _disable_first_if_raising_value_error, _check_strict_int, []),
-            ("M02_max_states_zero", mod_models, "models.py", "validate_max_states", _replace_first_cmp(ast.LtE, ast.Lt), _check_max_states_zero, []),
-            ("M03_tick_off_by_one", mod_models, "models.py", "tick", _replace_first_cmp(ast.Lt, ast.LtE), _check_tick_exact_one, []),
-            ("M04_validate_af_zero", mod_models, "models.py", "validate_af", _disable_first_if_raising_value_error, _check_validate_af, []),
-            ("M05_fdd_prune_shift", mod_fdd, "fdd.py", "prune", _replace_first_binop(ast.LShift, ast.RShift), _check_prune_keeps_winner, []),
-            ("M06_fdd_sweep_bounds", mod_fdd, "fdd.py", "sweep_events", _replace_first_cmp(ast.Lt, ast.LtE), _check_sweep_adjacent_spans, []),
-            ("M07_fdd_prep_wildcard", mod_fdd, "fdd.py", "prep_policy", _replace_bool_op(ast.And, ast.Or), _check_prep_wildcard_and, []),
-            ("M08_fdd_diff_polarity", mod_fdd, "fdd.py", "diff_family", _replace_first_cmp(ast.Eq, ast.NotEq), _check_diff_equiv_verdict, [(mod_analysis, "diff_family")]),
-            ("M09_fdd_shadow_coop", mod_fdd, "fdd.py", "shadow_family", _mutate_shadow_cooperative_threshold, _check_shadow_cooperative_2way, [(mod_analysis, "shadow_family")]),
-            ("M10_active_fams_af0", mod_analysis, "analysis.py", "_active_families", _replace_first_cmp(ast.NotEq, ast.Eq), _check_active_families_af0, []),
-            ("M11_verify_polarity", mod_analysis, "analysis.py", "run_verify", _swap_verify_metric_polarity, _check_verify_metric_polarity, []),
-            ("M12_verify_empty_spec", mod_analysis, "analysis.py", "run_verify", _disable_first_if_raising_value_error, _check_verify_empty_specs, []),
-            ("M13_port_span_single", mod_parsers, "parsers.py", "port_span", _replace_first_cmp(ast.LtE, ast.Lt), _check_port_span_single, []),
-            ("M14_cisco_wildcard", mod_parsers, "parsers.py", "parse_addr", _disable_cisco_wildcard_check, _check_cisco_non_contiguous_wildcard, []),
-            ("M15_dup_json_keys", mod_parsers, "parsers.py", "_reject_duplicate_json_keys", _disable_first_if_raising_value_error, _check_duplicate_json_keys, []),
-            ("M16_nacl_icmp_neg", mod_parsers, "parsers.py", "_parse_aws_nacl", _disable_nacl_icmp_check, _check_nacl_icmp_negative_type, []),
-            ("M17_nacl_rule_range", mod_parsers, "parsers.py", "_parse_aws_nacl", _disable_nacl_rule_range, _check_nacl_rule_number_bounds, []),
-            ("M18_ipt_multiport15", mod_iptables, "iptables.py", "_parse_multiport_dports", _replace_first_const(15, 20), _check_iptables_multiport_limit, []),
-            ("M19_ipt_no_commit", mod_iptables, "iptables.py", "parse_iptables_save", _disable_ipt_missing_commit, _check_iptables_missing_commit, []),
-            ("M20_sarif_leak_level", mod_sarif, "sarif.py", "build_sarif", _replace_first_const("error", "warning"), _check_sarif_leak_error_level, []),
+    def test_24_surgical_ast_mutants_across_all_8_modules_killed_by_real_suite(self) -> None:
+        """Verify 24/24 injected semantic bugs across ALL 8 production modules are killed by real tests."""
+        mutants: list[
+            tuple[
+                str,
+                types.ModuleType,
+                str,
+                str,
+                Callable[[ast.FunctionDef], bool],
+                str,
+                str,
+                str,
+            ]
+        ] = [
+            # models.py (3)
+            ("M01_models_strict_int", mod_models, "models.py", "require_strict_int",
+             _disable_first_if_raising_value_error,
+             "tests.test_precision_hostile", "MalformedInputContractTests",
+             "test_aws_json_rejects_bool_and_float_integers"),
+            ("M02_models_max_states", mod_models, "models.py", "validate_max_states",
+             _replace_first_cmp(ast.LtE, ast.Lt),
+             "tests.test_precision_hostile", "MalformedInputContractTests",
+             "test_cli_and_api_reject_non_positive_max_states_and_non_bool_defaults"),
+            ("M03_models_tick_bound", mod_models, "models.py", "tick",
+             _replace_first_cmp(ast.Lt, ast.LtE),
+             "tests.test_precision_hostile", "HugeInputAndScaleContractTests",
+             "test_audit_p1_tick_exact_boundary_and_bounded_file_read"),
+            # fdd.py (4)
+            ("M04_fdd_prune_shift", mod_fdd, "fdd.py", "prune",
+             _replace_first_binop(ast.LShift, ast.RShift),
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_leaf_prune_popcount_at_most_one_invariant"),
+            ("M05_fdd_sweep_start", mod_fdd, "fdd.py", "sweep_events",
+             _replace_first_cmp(ast.LtE, ast.Lt),
+             "tests.test_wallproof_hostile", "DualStackIPv6AndShadowingTests",
+             "test_ipv6_full_space_boundaries"),
+            ("M06_fdd_prep_wildcard", mod_fdd, "fdd.py", "prep_policy",
+             _replace_bool_op(ast.And, ast.Or),
+             "tests.test_wallproof_hostile", "EquivalenceAlgebraAndInvariantsTests",
+             "test_rule_reordering_overlapping_opposite_action_detected"),
+            ("M07_fdd_shadow_gap", mod_fdd, "fdd.py", "shadow_family",
+             _disable_shadow_uncovered_abort,
+             "tests.test_wallproof_hostile", "DualStackIPv6AndShadowingTests",
+             "test_shadow_almost_covered_single_host_gap_not_dead"),
+            # analysis.py (3)
+            ("M08_analysis_af0", mod_analysis, "analysis.py", "_active_families",
+             _mutate_active_families_miss_af0,
+             "tests.test_wallproof_hostile", "VerifierHardeningAndInvariantsTests",
+             "test_p0_af0_diff_transitivity_and_congruence"),
+            ("M09_analysis_verify_pol", mod_analysis, "analysis.py", "run_verify",
+             _swap_verify_violation_polarity,
+             "tests.test_wallproof_hostile", "VerifierHardeningAndInvariantsTests",
+             "test_verify_bundled_invariants_pass_old_and_fail_new"),
+            ("M10_analysis_empty_spec", mod_analysis, "analysis.py", "run_verify",
+             _disable_first_if_raising_value_error,
+             "tests.test_precision_hostile", "EmptyInputContractTests",
+             "test_empty_verify_specs_fails_loudly_to_prevent_vacuous_pass"),
+            # parsers.py (5)
+            ("M11_parsers_port_span", mod_parsers, "parsers.py", "port_span",
+             _replace_first_cmp(ast.LtE, ast.Lt),
+             "tests.test_wallproof_hostile", "CiscoIOSHostileParserTests",
+             "test_cisco_port_boundaries_0_and_65535"),
+            ("M12_parsers_wildcard", mod_parsers, "parsers.py", "parse_addr",
+             _disable_cisco_wildcard_check,
+             "tests.test_wallproof_hostile", "CiscoIOSHostileParserTests",
+             "test_cisco_rejects_non_contiguous_wildcards"),
+            ("M13_parsers_dup_json", mod_parsers, "parsers.py", "_reject_duplicate_json_keys",
+             _disable_first_if_raising_value_error,
+             "tests.test_precision_hostile", "AmbiguousInputContractTests",
+             "test_aws_json_rejects_duplicate_keys_anti_smuggling"),
+            ("M14_parsers_nacl_icmp", mod_parsers, "parsers.py", "_parse_aws_nacl",
+             _disable_nacl_icmp_check,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_r5_p1_icmp_negative_type_and_explicit_full_range_ports_rejected"),
+            ("M15_parsers_nacl_range", mod_parsers, "parsers.py", "_parse_aws_nacl",
+             _disable_nacl_rule_range,
+             "tests.test_precision_hostile", "MalformedInputContractTests",
+             "test_aws_nacl_rejects_out_of_range_rule_numbers"),
+            # iptables.py (3)
+            ("M16_ipt_multiport15", mod_iptables, "iptables.py", "_parse_multiport_dports",
+             _replace_first_const(15, 20),
+             "tests.test_iptables_and_sarif", "LinuxIptablesSaveParserTests",
+             "test_iptables_rejects_stateful_negation_nat_truncation_and_malformed"),
+            ("M17_ipt_no_commit", mod_iptables, "iptables.py", "parse_iptables_save",
+             _disable_ipt_missing_commit,
+             "tests.test_iptables_and_sarif", "LinuxIptablesSaveParserTests",
+             "test_iptables_rejects_stateful_negation_nat_truncation_and_malformed"),
+            ("M18_ipt_unknown_chain", mod_iptables, "iptables.py", "parse_iptables_save",
+             _disable_ipt_unknown_chain,
+             "tests.test_iptables_and_sarif", "LinuxIptablesSaveParserTests",
+             "test_r7_p0_iptables_unknown_chain_fails_closed"),
+            # sarif.py (2)
+            ("M19_sarif_leak_level", mod_sarif, "sarif.py", "build_sarif",
+             _replace_first_const("error", "warning"),
+             "tests.test_iptables_and_sarif", "Sarif210OutputContractTests",
+             "test_r7_p1_sarif_demo_shadow_file_uri_encoding_and_type_guards"),
+            ("M20_sarif_empty_uri", mod_sarif, "sarif.py", "_normalize_uri",
+             _disable_first_if_raising_value_error,
+             "tests.test_iptables_and_sarif", "Sarif210OutputContractTests",
+             "test_r7_p1_sarif_demo_shadow_file_uri_encoding_and_type_guards"),
+            # svg.py (2)
+            ("M21_svg_xss_escape", mod_svg, "svg.py", "_svg_text",
+             _disable_svg_html_escape,
+             "tests.test_wallproof_hostile", "SvgSecurityDeterminismAndCliTests",
+             "test_svg_escapes_html_and_xss_in_rule_ids"),
+            ("M22_svg_egress_axis", mod_svg, "svg.py", "render_svg",
+             _break_svg_egress_axis,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_audit_p1_egress_dst_cidrs_svg_leak_priority_lf_and_cli_flags"),
+            # cli.py (2)
+            ("M23_cli_diff_exit", mod_cli, "cli.py", "main",
+             _invert_cli_diff_exit_code,
+             "tests.test_wallproof_hostile", "SvgSecurityDeterminismAndCliTests",
+             "test_cli_diff_equivalent_exit_0_and_not_equivalent_exit_1"),
+            ("M24_cli_chain_guard", mod_cli, "cli.py", "main",
+             _disable_cli_chain_requires_iptables,
+             "tests.test_precision_hostile", "AlgebraicAndPropertyFuzzingTests",
+             "test_audit_p1_egress_dst_cidrs_svg_leak_priority_lf_and_cli_flags"),
         ]
+
+        covered_modules = {filename for _, _, filename, _, _, _, _, _ in mutants}
+        expected_modules = {
+            "models.py", "fdd.py", "analysis.py", "parsers.py",
+            "iptables.py", "sarif.py", "svg.py", "cli.py",
+        }
+        self.assertEqual(covered_modules, expected_modules, "All 8 production modules must be mutated")
 
         t0 = time.perf_counter()
         survived: list[str] = []
 
-        for mid, module, filename, fn_name, transform, check_fn, aliases in mutants:
-            # 1. Confirm baseline check passes BEFORE mutation
-            check_fn()
+        for mid, module, filename, fn_name, transform, t_mod, t_cls, t_meth in mutants:
+            # 1. Confirm the REAL test method passes BEFORE mutation
+            self.assertTrue(
+                _run_real_test(t_mod, t_cls, t_meth),
+                f"Baseline real test {t_cls}.{t_meth} failed before mutating {mid}",
+            )
 
-            # 2. Inject mutant in memory and confirm check FAILS (mutant killed)
+            # 2. Inject mutant in memory across ALL module aliases and verify REAL test FAILS
             orig = getattr(module, fn_name)
             mutant_fn = _compile_mutated_function(module, filename, fn_name, transform)
-            setattr(module, fn_name, mutant_fn)
-            for alias_mod, alias_attr in aliases:
-                setattr(alias_mod, alias_attr, mutant_fn)
+            patched: list[tuple[types.ModuleType, str]] = []
+            for mod in _WALLPROOF_MODULES:
+                for attr, val in list(vars(mod).items()):
+                    if val is orig:
+                        setattr(mod, attr, mutant_fn)
+                        patched.append((mod, attr))
             try:
-                killed = False
-                try:
-                    check_fn()
-                except (AssertionError, ValueError, wallproof.BudgetExceeded):
-                    killed = True
-                if not killed:
+                if _run_real_test(t_mod, t_cls, t_meth):
                     survived.append(mid)
             finally:
-                setattr(module, fn_name, orig)
-                for alias_mod, alias_attr in aliases:
-                    setattr(alias_mod, alias_attr, orig)
+                for mod, attr in patched:
+                    setattr(mod, attr, orig)
 
         elapsed = time.perf_counter() - t0
         killed_count = len(mutants) - len(survived)
-        print(f"\n[MUTATION] {killed_count}/{len(mutants)} AST mutants killed ({100.0 * killed_count / len(mutants):.1f}%) in {elapsed:.3f}s")
+        print(
+            f"\n[MUTATION] {killed_count}/{len(mutants)} real-suite AST mutants killed "
+            f"across {len(covered_modules)} modules ({100.0 * killed_count / len(mutants):.1f}%) in {elapsed:.3f}s"
+        )
         self.assertEqual(survived, [], f"Surviving mutants detected: {survived}")
 
 

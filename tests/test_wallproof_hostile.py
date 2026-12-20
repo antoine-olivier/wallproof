@@ -10,10 +10,9 @@ import unittest
 import xml.etree.ElementTree as ET
 from contextlib import redirect_stderr, redirect_stdout
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT))
 import wallproof
 
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIX_DIR = REPO_ROOT / "fixtures"
 
 
@@ -200,7 +199,7 @@ class CiscoIOSHostileParserTests(unittest.TestCase):
 
     def test_cisco_numbered_and_extended_prefixes(self) -> None:
         a = wallproof.parse_policy("access-list 101 permit tcp any any eq 443\naccess-list 101 extended deny ip any any")
-        b = wallproof.parse_policy("allow tcp any any 443\ndeny any any any any")
+        b = wallproof.parse_policy("allow tcp any4 any4 443\ndeny any any4 any4 any")
         self.assertEqual(wallproof.run_diff(a, b)["verdict"], "EQUIVALENT")
 
     def test_cisco_rejects_standard_acl_without_proto_dst(self) -> None:
@@ -267,9 +266,11 @@ class CiscoIOSHostileParserTests(unittest.TestCase):
                 wallproof.parse_policy(f"allow {proto} any any any")
 
     def test_cisco_numeric_protocols_0_to_255(self) -> None:
-        for p in (0, 1, 6, 17, 47, 50, 58, 89, 255):
+        for p in (0, 1, 6, 17, 47, 50, 89, 255):
             r = wallproof.parse_policy(f"allow {p} 10.0.0.0/24 any any")
             self.assertEqual(r[0][3][0], (p, p + 1))
+        r_v6 = wallproof.parse_policy("allow 58 2001:db8::/32 any6 any")
+        self.assertEqual((r_v6[0][2], r_v6[0][3][0]), (6, (58, 59)))
 
 
 class AwsJsonAndCrossVendorTests(unittest.TestCase):
@@ -514,14 +515,14 @@ class EquivalenceAlgebraAndInvariantsTests(unittest.TestCase):
         self.assertEqual(rep["families"][0]["leaked_cidrs"], ["10.5.0.0/24"])
 
     def test_proto_any_minus_tcp_splits_correctly(self) -> None:
-        a = wallproof.parse_policy("allow any 10.0.0.1/32 172.16.0.1/32 443")
-        b = wallproof.parse_policy("allow tcp 10.0.0.1/32 172.16.0.1/32 443")
+        a = wallproof.parse_policy("allow any 10.0.0.1/32 172.16.0.1/32 any")
+        b = wallproof.parse_policy("allow tcp 10.0.0.1/32 172.16.0.1/32 any")
         rep = wallproof.run_diff(a, b)
-        self.assertEqual((rep["families"][0]["leaked"], rep["families"][0]["tightened"]), (0, 255))
+        self.assertEqual((rep["families"][0]["leaked"], rep["families"][0]["tightened"]), (0, 255 * 65536))
 
     def test_witness_prefers_tcp_when_proto_is_any(self) -> None:
-        rep = wallproof.run_diff([], wallproof.parse_policy("allow any 10.0.0.1/32 172.16.0.1/32 443"))
-        self.assertTrue(rep["families"][0]["leak_info"]["packet"].endswith(":443/tcp"))
+        rep = wallproof.run_diff([], wallproof.parse_policy("allow any 10.0.0.1/32 172.16.0.1/32 any"))
+        self.assertTrue(rep["families"][0]["leak_info"]["packet"].endswith(":0/tcp"))
 
 
 class SvgSecurityDeterminismAndCliTests(unittest.TestCase):
@@ -542,8 +543,8 @@ class SvgSecurityDeterminismAndCliTests(unittest.TestCase):
             (wallproof.parse_policy((FIX_DIR / "demo_cisco_old.txt").read_text("utf-8")),
              wallproof.parse_policy((FIX_DIR / "demo_cisco_new.txt").read_text("utf-8"))),
             (wallproof.parse_policy("allow tcp any any 443"), wallproof.parse_policy("allow tcp any any 443")),
-            (wallproof.parse_policy("allow any 10.0.0.1/32 172.16.0.1/32 443"),
-             wallproof.parse_policy("allow tcp 10.0.0.1/32 172.16.0.1/32 443")),
+            (wallproof.parse_policy("allow any 10.0.0.1/32 172.16.0.1/32 any"),
+             wallproof.parse_policy("allow tcp 10.0.0.1/32 172.16.0.1/32 any")),
             (wallproof.parse_policy((FIX_DIR / "demo_aws_nacl_old.json").read_text("utf-8")),
              wallproof.parse_policy((FIX_DIR / "demo_aws_nacl_new.json").read_text("utf-8"))),
         ]
@@ -866,13 +867,13 @@ class VerifierHardeningAndInvariantsTests(unittest.TestCase):
         sh_a = wallproof.run_shadow(wallproof.parse_policy("allow tcp 10.0.0.0/24 any 443\n1 allow tcp 10.0.0.1/32 any 443\n"))
         self.assertEqual(len(sh_a), 1)
         self.assertEqual((sh_a[0]["rule"], sh_a[0]["action"], sh_a[0]["shadowed_by"]), ("#1", "ALLOW", ["#1"]))
-        # Case B: multi-block Cisco ACL with duplicate sequence #20 (first dead, second live).
+        # Case B: dual-stack Cisco ACL with duplicate sequence #20 (v4 dead, v6 live).
         acl_b = (
             "ip access-list extended A\n"
             " 10 permit tcp 10.0.0.0 0.0.0.255 any eq 443\n"
             " 20 deny tcp host 10.0.0.5 any eq 443\n"
-            "ip access-list extended B\n"
-            " 20 permit tcp host 192.0.2.9 any eq 80\n"
+            "ipv6 access-list B\n"
+            " 20 permit tcp host 2001:db8::9 any eq 80\n"
         )
         sh_b = wallproof.run_shadow(wallproof.parse_policy(acl_b))
         self.assertEqual(len(sh_b), 1)

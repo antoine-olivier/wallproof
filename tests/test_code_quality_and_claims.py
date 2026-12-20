@@ -112,6 +112,23 @@ class CodeQualityAndClaimsMatrixTests(unittest.TestCase):
         missing = [name for name in cited_tests if name not in actual_tests]
         self.assertEqual(missing, [], f"Orphaned README claims pointing to non-existent tests: {missing}")
 
+    def test_test_suite_hygiene_no_sys_path_hacks_or_multi_imports(self) -> None:
+        for test_file in sorted(TESTS_DIR.glob("test_*.py")):
+            text = test_file.read_text(encoding="utf-8")
+            tree = ast.parse(text, filename=str(test_file), feature_version=(3, 10))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    if (
+                        node.func.attr == "insert"
+                        and isinstance(node.func.value, ast.Attribute)
+                        and node.func.value.attr == "path"
+                        and isinstance(node.func.value.value, ast.Name)
+                        and node.func.value.value.id == "sys"
+                    ):
+                        self.fail(f"{test_file.name}:{node.lineno}: remove sys.path.insert hack")
+            e401 = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Import) and len(n.names) > 1]
+            self.assertEqual(e401, [], f"{test_file.name}: PEP 8 E401 multi-import on lines {e401}")
+
 
 if __name__ == "__main__":
     unittest.main()
