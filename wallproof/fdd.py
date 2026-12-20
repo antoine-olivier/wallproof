@@ -475,7 +475,7 @@ def shadow_family(rules: list[FamilyRule], af: int, max_states: int = 100000) ->
     sweep.sort()
 
     other_dims = tuple(d for d in range(4) if d != best_dim)
-    prev_masks: dict[int, int] = {}
+    prev_lists: dict[int, list[int]] = {}
     active_reps: set[int] = set()
     for _coord, kind, idx in sweep:
         if kind == 0:
@@ -487,16 +487,23 @@ def shadow_family(rules: list[FamilyRule], af: int, max_states: int = 100000) ->
             box_o = rules[other][2]
             if all(box_o[d][0] < box_i[d][1] and box_o[d][1] > box_i[d][0] for d in other_dims):
                 if other < idx:
-                    prev_masks[idx] = prev_masks.get(idx, 0) | (1 << other)
+                    prev_lists.setdefault(idx, []).append(other)
                 else:
-                    prev_masks[other] = prev_masks.get(other, 0) | (1 << idx)
+                    prev_lists.setdefault(other, []).append(idx)
         active_reps.add(idx)
 
-    def _prove_cover(rbox: FullBox4D, prev_mask: int) -> tuple[bool, int]:
-        cover_wild = [prev_mask] * 5
+    def _prove_cover(rbox: FullBox4D, prior_indices: list[int]) -> tuple[bool, list[int]]:
+        prior_sorted = sorted(prior_indices)
+        m_loc = len(prior_sorted)
+        work_budget[0] -= m_loc
+        if work_budget[0] < 0:
+            raise BudgetExceeded()
+        loc_iv = [[intervals[dim][gidx] for gidx in prior_sorted] for dim in range(4)]
+        full_loc_mask = (1 << m_loc) - 1
+        cover_wild = [full_loc_mask] * 5
         for dim in range(3, -1, -1):
             r_lo, r_hi = rbox[dim]
-            d_iv = intervals[dim]
+            d_iv = loc_iv[dim]
             mask_d = 0
             rem = cover_wild[dim + 1]
             while rem:
@@ -510,7 +517,7 @@ def shadow_family(rules: list[FamilyRule], af: int, max_states: int = 100000) ->
         @functools.lru_cache(maxsize=None)
         def cover_node(dim: int, mask: int) -> tuple[bool, int]:
             tick(budget)
-            cur, events = sweep_events(rbox[dim][0], rbox[dim][1], intervals[dim], mask, work_budget)
+            cur, events = sweep_events(rbox[dim][0], rbox[dim][1], loc_iv[dim], mask, work_budget)
             used_mask = 0
             for nxt in sorted(events) + [rbox[dim][1]]:
                 covered, sub_used = cover(dim + 1, prune(cur, cover_wild[dim + 1]))
@@ -525,38 +532,39 @@ def shadow_family(rules: list[FamilyRule], af: int, max_states: int = 100000) ->
                 return (mask != 0), mask
             return cover_node(dim, mask)
 
-        return cover(0, prune(prev_mask, cover_wild[0]))
+        ok, used_loc = cover(0, prune(full_loc_mask, cover_wild[0]))
+        if not ok:
+            return False, []
+        return True, [prior_sorted[lidx] for lidx in _iter_set_bits(used_loc)]
 
     dead: list[dict[str, Any]] = []
-    rep_dead_used: dict[int, int] = {}
-    dup_cached_used: dict[int, int] = {}
+    rep_dead_used: dict[int, list[int]] = {}
+    dup_cached_used: dict[int, list[int]] = {}
 
     for idx, (rid, allow, rbox) in enumerate(rules):
         tick(budget)
         base_idx = dup_of.get(idx)
         if base_idx is not None:
             if base_idx in rep_dead_used:
-                is_covered, used_mask = True, rep_dead_used[base_idx]
+                is_covered, covering_indices = True, rep_dead_used[base_idx]
             elif base_idx in dup_cached_used:
-                is_covered, used_mask = True, dup_cached_used[base_idx]
+                is_covered, covering_indices = True, dup_cached_used[base_idx]
             else:
-                dup_prev = prev_masks.get(base_idx, 0) | (1 << base_idx)
-                is_covered, used_mask = _prove_cover(rbox, dup_prev)
-                dup_cached_used[base_idx] = used_mask
+                dup_prior = [*prev_lists.get(base_idx, ()), base_idx]
+                is_covered, covering_indices = _prove_cover(rbox, dup_prior)
+                dup_cached_used[base_idx] = covering_indices
         else:
-            prev_mask = prev_masks.get(idx, 0)
-            if not prev_mask:
+            prior_indices = prev_lists.get(idx)
+            if not prior_indices:
                 continue
-            is_covered, used_mask = _prove_cover(rbox, prev_mask)
+            is_covered, covering_indices = _prove_cover(rbox, prior_indices)
             if is_covered:
-                rep_dead_used[idx] = used_mask
+                rep_dead_used[idx] = covering_indices
 
         if is_covered:
-            cover_count = used_mask.bit_count()
-            work_budget[0] -= cover_count
+            work_budget[0] -= len(covering_indices)
             if work_budget[0] < 0:
                 raise BudgetExceeded()
-            covering_indices = list(_iter_set_bits(used_mask))
             covering_rules = [rules[cidx] for cidx in covering_indices]
             dead.append({
                 "af": af_val,
@@ -565,7 +573,7 @@ def shadow_family(rules: list[FamilyRule], af: int, max_states: int = 100000) ->
                 "action": "ALLOW" if allow else "DENY",
                 "cooperative": len(covering_rules) > 1,
                 "shadowed_by": [rule[0] for rule in covering_rules],
-                "shadowed_by_indices": covering_indices,
+                "shadowed_by_indices": list(covering_indices),
                 "contradictory": any(rule[1] != allow for rule in covering_rules),
             })
     return dead

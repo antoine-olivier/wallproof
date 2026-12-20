@@ -18,8 +18,8 @@ SARIF_VERSION = "2.1.0"
 TOOL_NAME = "wallproof"
 TOOL_VERSION = VERSION
 TOOL_URI = "https://github.com/antoine-olivier/wallproof"
-_IPT_LINE_RE = re.compile(r"^IPT#(\d+)(?:\.\d+)?$")
-_IPT_MULTIPORT_RE = re.compile(r"^IPT#(\d+)\.(\d+)$")
+_IPT_LINE_RE = re.compile(r"\AIPT#([1-9]\d*)(?:\.\d+)?\Z", re.ASCII)
+_IPT_MULTIPORT_RE = re.compile(r"\AIPT#([1-9]\d*)\.(\d+)\Z", re.ASCII)
 
 _RULES_CATALOG: list[dict[str, Any]] = [
     {

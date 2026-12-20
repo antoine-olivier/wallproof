@@ -97,15 +97,35 @@ def _disambiguate_labels(raw_labels: list[str], limit: int) -> list[str]:
                     labels[i] = cand
                 else:
                     labels[i] = _clip_middle(f"{base[diff_pos:] or base}{suffix}", limit)
-    # Final fallback: append numeric tag if tight budget still leaves identical shortened labels
+    # Final fallback: guarantee global uniqueness across ALL shortened labels with smallest free #seq tag
     final_groups: dict[str, list[int]] = {}
     for idx, lbl in enumerate(labels):
         final_groups.setdefault(lbl, []).append(idx)
+    colliding_idxs: set[int] = set()
     for idxs in final_groups.values():
         if len({raw_labels[i] for i in idxs}) > 1:
-            for seq, i in enumerate(idxs, 1):
-                tag = f"#{seq}"
-                labels[i] = labels[i][: max(1, limit - len(tag))] + tag
+            colliding_idxs.update(idxs)
+    if colliding_idxs:
+        used: set[str] = {labels[i] for i in range(len(labels)) if i not in colliding_idxs}
+        raw_to_assigned: dict[str, str] = {}
+        for idxs in final_groups.values():
+            if len({raw_labels[i] for i in idxs}) <= 1:
+                continue
+            for i in idxs:
+                raw = raw_labels[i]
+                if raw in raw_to_assigned:
+                    labels[i] = raw_to_assigned[raw]
+                    continue
+                seq = 1
+                while True:
+                    tag = f"#{seq}"
+                    cand = labels[i][: max(1, limit - len(tag))] + tag
+                    if cand not in used:
+                        used.add(cand)
+                        raw_to_assigned[raw] = cand
+                        labels[i] = cand
+                        break
+                    seq += 1
     return labels
 
 

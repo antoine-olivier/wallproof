@@ -14,6 +14,7 @@ from .models import (
     FullBox4D,
     Rule,
     Span,
+    _IptPolicyId,
     require_strict_bool,
     require_strict_int,
     validate_af,
@@ -200,7 +201,12 @@ def run_shadow(rules: list[Rule], max_states: int = 100000) -> list[dict[str, An
     full_policy_box = ((0, 256), (0, 65536), None, None)
     builtin_ipt_policies = {"IPT:INPUT:POLICY", "IPT:FORWARD:POLICY", "IPT:OUTPUT:POLICY"}
     for idx, (rid, _allow, rule_af, rule_box) in enumerate(rules):
-        is_terminal_for_af = rule_af in {4, 6} and idx == last_idx_by_af.get(rule_af) and idx > last_af0_idx
+        is_terminal_for_af = (
+            isinstance(rid, _IptPolicyId)
+            and rule_af in {4, 6}
+            and idx == last_idx_by_af.get(rule_af)
+            and idx > last_af0_idx
+        )
         if is_terminal_for_af and rule_box == full_policy_box and rid in builtin_ipt_policies:
             # Built-in netfilter terminal chain policy is a mandatory fallback, never a deletable rule.
             continue

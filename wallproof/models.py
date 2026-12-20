@@ -124,6 +124,12 @@ class BudgetExceeded(Exception):
     """Raised when the FDD internal state budget (--max-states) is exhausted (CLI exit 3)."""
 
 
+class _IptPolicyId(str):
+    """Internal str subclass tagging genuine iptables-save terminal `:CHAIN` fallback policies."""
+
+    __slots__ = ()
+
+
 def require_strict_int(value: Any, field: str) -> int:
     """Validate that value is a genuine JSON/Python integer (rejects bool, float, str, None).
 
